@@ -1,0 +1,622 @@
+const DB_NAME = "mockly-exams";
+const DB_VERSION = 1;
+const STORE = "exams";
+const app = document.querySelector("#app");
+const toast = document.querySelector("#toast");
+
+let db;
+let screen = { name: "home" };
+let createState = null;
+let activeAttempt = null;
+let toastTimer;
+
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+})[char]);
+const newId = () => crypto.randomUUID();
+const average = (values) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+const formatDate = (value) => new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function openDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) {
+        request.result.createObjectStore(STORE, { keyPath: "id" });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function allExams() {
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
+    request.onsuccess = () => resolve(request.result.sort((a, b) => b.createdAt - a.createdAt));
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function saveExam(exam) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE, "readwrite");
+    transaction.objectStore(STORE).put(exam);
+    transaction.oncomplete = () => resolve(exam);
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+function notify(message) {
+  toast.textContent = message;
+  toast.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("visible"), 2800);
+}
+
+function setScreen(name, data = {}) {
+  screen = { name, ...data };
+  window.scrollTo(0, 0);
+  render().catch((error) => {
+    console.error(error);
+    app.innerHTML = `<section class="empty-state"><div class="empty-art">!</div><h2>Couldn't load this page</h2><p>${escapeHtml(error.message || "An unexpected error occurred.")}</p><button class="button button-secondary" data-action="home">Back to dashboard</button></section>`;
+  });
+}
+
+async function render() {
+  if (!db) return;
+  if (screen.name === "home") return renderHome();
+  if (screen.name === "create") return renderCreate();
+  if (screen.name === "exam") return renderExamDashboard(screen.examId);
+  if (screen.name === "run") return renderRun();
+  if (screen.name === "result") return renderResult(screen.examId, screen.attemptId);
+  if (screen.name === "review") return renderReview(screen.examId, screen.attemptId);
+}
+
+async function renderHome() {
+  const exams = await allExams();
+  if (!exams.length) {
+    app.innerHTML = `
+      <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Practice with purpose.</h1><p class="subheading">Build a question bank, generate balanced exam sets, and see how your scores improve.</p></div></div>
+      <section class="empty-state"><div class="empty-art">✦</div><h2>Your exam library is ready</h2><p>Create your first exam by importing a spreadsheet. Your questions, sets, and results are saved privately on this device.</p><button class="button button-primary" data-action="create"><span class="plus">+</span> Create your first exam</button></section>`;
+    return;
+  }
+  app.innerHTML = `
+    <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Welcome back.</h1><p class="subheading">Choose an exam to review your progress or continue practicing.</p></div><button class="button button-primary" data-action="create"><span class="plus">+</span> Create new exam</button></div>
+    <div class="section-label"><h2>Your exams</h2><span class="muted">${exams.length} ${exams.length === 1 ? "exam" : "exams"}</span></div>
+    <div class="exam-grid">${exams.map((exam) => {
+      const completed = exam.attempts.filter((attempt) => attempt.status === "completed");
+      const score = completed.length ? Math.round(average(completed.map((attempt) => attempt.score))) : null;
+      const drafts = exam.attempts.filter((attempt) => attempt.status === "inProgress").length;
+      return `<article class="exam-card" data-action="open-exam" data-exam-id="${escapeHtml(exam.id)}">
+        <div class="card-icon">▤</div><h3>${escapeHtml(exam.name)}</h3>
+        <div class="card-meta">${exam.questions.length} questions · ${exam.sets.length} sets</div>
+        <div class="card-bottom"><span class="score-pill">${score === null ? "Not started" : `Average ${score}%`}</span><span class="card-meta">${drafts ? `${drafts} in progress` : `${completed.length} runs`}</span></div>
+      </article>`;
+    }).join("")}</div>`;
+}
+
+function columnSelect(key, label, required = true) {
+  const headers = createState.headers;
+  const options = headers.map((header, index) => `<option value="${index}" ${createState.mapping[key] === index ? "selected" : ""}>${escapeHtml(header || `Column ${index + 1}`)}</option>`).join("");
+  return `<div class="field"><label for="map-${key}">${label}${required ? " *" : ""}</label><select id="map-${key}" data-map="${key}"><option value="">Choose a column</option>${options}</select></div>`;
+}
+
+function renderCreate() {
+  if (!createState) createState = { fileName: "", rows: [], headers: [], mapping: {}, optionMode: "single", topics: [] };
+  const state = createState;
+  const hasData = state.rows.length > 0;
+  const topicSection = hasData ? `
+    <div class="form-section"><h2>3. Choose your topic balance</h2><p class="field-hint">Set the share of questions for each topic in every exam set. The total must equal 100%.</p>
+      ${state.topics.length ? `<table class="topic-table"><thead><tr><th>Topic</th><th>Questions in bank</th><th>Share</th></tr></thead><tbody>${state.topics.map((topic, index) => `<tr><td>${escapeHtml(topic.name)}</td><td>${topic.count}</td><td><input aria-label="Percentage for ${escapeHtml(topic.name)}" type="number" min="0" max="100" step="1" value="${topic.percent}" data-topic-index="${index}"> %</td></tr>`).join("")}</tbody></table><div class="topic-summary ${state.topicTotal !== 100 ? "invalid" : ""}">Distribution total: <strong>${state.topicTotal}%</strong>${state.topicTotal !== 100 ? " — adjust the percentages to equal 100%." : " — balanced and ready."}</div>` : `<div class="preview-box">Map the topic column to see the available topics.</div>`}
+    </div>` : "";
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="home">← Dashboard</button> <span> / Create exam</span></div>
+    <div class="page-heading"><div><div class="eyebrow">New exam</div><h1>Build your question bank.</h1><p class="subheading">Import questions, map your spreadsheet, and generate balanced sets.</p></div></div>
+    <form id="create-form" class="panel form-panel" novalidate>
+      <div class="form-section"><h2>1. Exam details & spreadsheet</h2><p class="field-hint">Give your exam a name, then upload an Excel or CSV question file. The first row should contain column headers.</p>
+        <div class="field-grid">
+          <div class="field"><label for="exam-name">Exam name *</label><input id="exam-name" name="examName" value="${escapeHtml(state.name || "")}" placeholder="e.g. Biology — final review"></div>
+          <div class="field"><label for="question-file">Question file *</label><div class="file-drop"><div class="file-icon">▦</div><div class="file-drop-content"><strong>${state.fileName ? "File selected" : "Choose a spreadsheet"}</strong><span>${escapeHtml(state.fileName || "Excel (.xlsx, .xls) or CSV")}</span></div><input id="question-file" type="file" accept=".xlsx,.xls,.csv"></div></div>
+        </div>
+        ${state.sheetNames?.length > 1 ? `<div class="field" style="margin-top:14px"><label for="sheet-select">Worksheet</label><select id="sheet-select">${state.sheetNames.map((name, i) => `<option value="${i}" ${i === state.sheetIndex ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></div>` : ""}
+      </div>
+      ${hasData ? `<div class="form-section"><h2>2. Map your columns</h2><p class="field-hint">Tell us where each question field lives. For answers, use comma-separated letters (A, C), option numbers (1, 3), or exact option text.</p>
+        <div class="mapping-grid">${columnSelect("topic", "Topic")}${columnSelect("question", "Question")}${columnSelect("correct", "Correct answer")}${columnSelect("explanation", "Explanation", false)}</div>
+        <div class="field"><span class="field-label">How are options stored? *</span><div class="mapping-toggle"><button type="button" class="${state.optionMode === "single" ? "active" : ""}" data-option-mode="single">One column</button><button type="button" class="${state.optionMode === "multiple" ? "active" : ""}" data-option-mode="multiple">Separate columns</button></div></div>
+        ${state.optionMode === "single" ? `<div class="mapping-grid">${columnSelect("options", "Options list")}<div class="field"><label for="option-delimiter">Separate options with</label><select id="option-delimiter"><option value="auto" ${state.delimiter === "auto" ? "selected" : ""}>New line, |, ;, or , (automatic)</option><option value="newline" ${state.delimiter === "newline" ? "selected" : ""}>New line</option><option value="pipe" ${state.delimiter === "pipe" ? "selected" : ""}>Vertical bar |</option><option value="semicolon" ${state.delimiter === "semicolon" ? "selected" : ""}>Semicolon ;</option><option value="comma" ${state.delimiter === "comma" ? "selected" : ""}>Comma ,</option></select></div></div>` : `<div class="field"><span class="field-label">Select option columns in display order *</span><div class="mapping-grid">${state.headers.map((header, index) => `<label class="field" style="display:flex;align-items:center;gap:8px;font-size:11px"><input type="checkbox" data-option-column="${index}" ${state.optionColumns?.includes(index) ? "checked" : ""} style="width:auto"> ${escapeHtml(header || `Column ${index + 1}`)}</label>`).join("")}</div></div>`}
+        <div class="field-grid"><div class="field"><label for="count-mode">Number of correct answers *</label><select id="count-mode"><option value="constant" ${state.countMode !== "column" ? "selected" : ""}>Use a constant for all questions</option><option value="column" ${state.countMode === "column" ? "selected" : ""}>Read from a column</option></select></div>${state.countMode === "column" ? columnSelect("count", "Answer count column") : `<div class="field"><label for="count-constant">Correct answers per question *</label><select id="count-constant">${[1, 2, 3].map((n) => `<option value="${n}" ${Number(state.countConstant || 1) === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>`}</div>
+        <div class="preview-box">Found ${state.rows.length} rows in “${escapeHtml(state.sheetNames?.[state.sheetIndex] || "worksheet")}”. Correct answers can be letters, numbers, or text matching the option. Example: <strong>A, C</strong>.</div>
+      </div>
+      <div class="form-section"><h2>3. Generate exam sets</h2><p class="field-hint">Each set uses the same topic mix. Questions are sampled without duplicates within a set; questions may appear in more than one set.</p>
+        <div class="field-grid"><div class="field"><label for="questions-per-set">Questions per set *</label><input id="questions-per-set" type="number" min="1" max="500" value="${escapeHtml(state.questionsPerSet || 20)}"></div><div class="field"><label for="set-count">Number of sets *</label><input id="set-count" type="number" min="1" max="100" value="${escapeHtml(state.setCount || 3)}"></div></div>
+      </div>${topicSection}
+      <div id="form-error" class="inline-error" role="alert"></div>
+      <div class="form-actions"><button type="button" class="button button-quiet" data-action="home">Cancel</button><button type="submit" class="button button-primary">Create exam & generate sets →</button></div>` : ""}
+    </form>`;
+  updateTopicSummary();
+}
+
+function updateTopicSummary() {
+  if (!createState?.topics) return;
+  createState.topicTotal = createState.topics.reduce((sum, topic) => sum + Number(topic.percent || 0), 0);
+  const summary = document.querySelector(".topic-summary");
+  if (summary) {
+    summary.classList.toggle("invalid", createState.topicTotal !== 100);
+    summary.innerHTML = `Distribution total: <strong>${createState.topicTotal}%</strong>${createState.topicTotal !== 100 ? " — adjust the percentages to equal 100%." : " — balanced and ready."}`;
+  }
+}
+
+function setTopicList() {
+  const topicColumn = Number(createState.mapping.topic);
+  const counts = new Map();
+  if (!Number.isInteger(topicColumn)) {
+    createState.topics = [];
+    return;
+  }
+  for (const row of createState.rows) {
+    const topic = String(row[topicColumn] ?? "").trim();
+    if (topic) counts.set(topic, (counts.get(topic) || 0) + 1);
+  }
+  const prior = new Map(createState.topics.map((topic) => [topic.name, topic.percent]));
+  const names = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  const defaultPercent = names.length ? Math.floor(100 / names.length) : 0;
+  let remainder = 100 - defaultPercent * names.length;
+  createState.topics = names.map((name) => ({
+    name,
+    count: counts.get(name),
+    percent: prior.has(name) ? prior.get(name) : defaultPercent + (remainder-- > 0 ? 1 : 0)
+  }));
+}
+
+function headerName(header, index) {
+  return String(header || `Column ${index + 1}`).trim();
+}
+
+async function readWorkbook(file) {
+  if (!window.XLSX) throw new Error("The spreadsheet reader is unavailable. Check your internet connection and reload the page.");
+  const buffer = await file.arrayBuffer();
+  const workbook = XLSX.read(buffer, { type: "array" });
+  if (!workbook.SheetNames.length) throw new Error("This file does not contain any worksheets.");
+  createState.workbook = workbook;
+  createState.sheetNames = workbook.SheetNames;
+  createState.sheetIndex = 0;
+  loadSheet(0);
+}
+
+function loadSheet(sheetIndex) {
+  createState.sheetIndex = sheetIndex;
+  const sheet = createState.workbook.Sheets[createState.sheetNames[sheetIndex]];
+  const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: "" });
+  if (!matrix.length || !matrix[0].length) throw new Error("The selected worksheet is empty.");
+  createState.headers = matrix[0].map(headerName);
+  createState.rows = matrix.slice(1).filter((row) => row.some((value) => String(value).trim()));
+  createState.mapping = {};
+  const findHeader = (pattern) => createState.headers.findIndex((header) => pattern.test(header.trim().toLowerCase()));
+  for (const [key, patterns] of Object.entries({
+    topic: [/^topic$/, /^subject$/, /^category$/],
+    question: [/^question$/, /^question text$/, /^prompt$/],
+    options: [/^options?$/, /^choices?$/, /^answers? options?$/],
+    correct: [/^correct answer$/, /^correct answers?$/, /^answer key$/, /^solution$/],
+    count: [/^number of correct answers?$/, /^correct answer count$/, /^answer count$/],
+    explanation: [/^explanation$/, /^rationale$/, /^feedback$/]
+  })) {
+    for (const pattern of patterns) {
+      const index = findHeader(pattern);
+      if (index >= 0) { createState.mapping[key] = index; break; }
+    }
+  }
+  createState.optionMode = "single";
+  createState.optionColumns = [];
+  createState.countMode = createState.mapping.count === undefined ? "constant" : "column";
+  createState.countConstant = 1;
+  createState.delimiter = "auto";
+  setTopicList();
+}
+
+function parseOptions(row) {
+  const state = createState;
+  if (state.optionMode === "multiple") {
+    return (state.optionColumns || []).map((index) => String(row[index] ?? "").trim()).filter(Boolean);
+  }
+  const value = String(row[state.mapping.options] ?? "").trim();
+  if (!value) return [];
+  if (state.delimiter === "newline") return value.split(/\r?\n/).map((part) => part.trim()).filter(Boolean);
+  if (state.delimiter === "pipe") return value.split("|").map((part) => part.trim()).filter(Boolean);
+  if (state.delimiter === "semicolon") return value.split(";").map((part) => part.trim()).filter(Boolean);
+  if (state.delimiter === "comma") return value.split(",").map((part) => part.trim()).filter(Boolean);
+  if (value.includes("\n")) return value.split(/\r?\n/).map((part) => part.trim()).filter(Boolean);
+  const separator = value.includes("|") ? "|" : value.includes(";") ? ";" : null;
+  return separator ? value.split(separator).map((part) => part.trim()).filter(Boolean) :
+    value.includes(",") ? value.split(",").map((part) => part.trim()).filter(Boolean) : [value];
+}
+
+function parseExpectedCount(row) {
+  const raw = createState.countMode === "column" ? row[createState.mapping.count] : createState.countConstant;
+  const count = Number(String(raw ?? "").trim());
+  if (![1, 2, 3].includes(count)) throw new Error("Each question must have 1, 2, or 3 correct answers.");
+  return count;
+}
+
+function parseCorrectAnswers(raw, options, expectedCount) {
+  const tokens = String(raw ?? "").trim().split(/[,;|\n]/).map((token) => token.trim()).filter(Boolean);
+  if (!tokens.length) throw new Error("A correct answer is missing.");
+  const indexes = tokens.map((token) => {
+    const letter = token.match(/^(?:option\s*)?([a-z])$/i);
+    const number = token.match(/^(?:option\s*)?(\d+)$/i);
+    let index = -1;
+    if (letter) index = letter[1].toUpperCase().charCodeAt(0) - 65;
+    else if (number) index = Number(number[1]) - 1;
+    else index = options.findIndex((option) => option.toLocaleLowerCase() === token.toLocaleLowerCase());
+    if (index < 0 || index >= options.length) throw new Error(`“${token}” does not match an option.`);
+    return index;
+  });
+  if (new Set(indexes).size !== indexes.length) throw new Error("The correct answer contains a duplicate option.");
+  if (indexes.length !== expectedCount) throw new Error(`Expected ${expectedCount} correct answer(s), but found ${indexes.length}.`);
+  return indexes.sort((a, b) => a - b);
+}
+
+function distributeQuestions(questionCount, topics) {
+  const exact = topics.map((topic) => questionCount * topic.percent / 100);
+  const allocated = exact.map(Math.floor);
+  let remaining = questionCount - allocated.reduce((sum, value) => sum + value, 0);
+  const order = exact.map((value, index) => ({ index, fraction: value - allocated[index] }))
+    .sort((a, b) => b.fraction - a.fraction || a.index - b.index);
+  for (let i = 0; i < remaining; i++) allocated[order[i].index]++;
+  return allocated;
+}
+
+function shuffled(items) {
+  const result = [...items];
+  for (let index = result.length - 1; index > 0; index--) {
+    const target = Math.floor(Math.random() * (index + 1));
+    [result[index], result[target]] = [result[target], result[index]];
+  }
+  return result;
+}
+
+function buildQuestions() {
+  const state = createState;
+  const questions = [];
+  for (const [rowIndex, row] of state.rows.entries()) {
+    const topic = String(row[state.mapping.topic] ?? "").trim();
+    const question = String(row[state.mapping.question] ?? "").trim();
+    if (!topic || !question) throw new Error(`Row ${rowIndex + 2} is missing a topic or question.`);
+    const options = parseOptions(row);
+    if (options.length < 2) throw new Error(`Row ${rowIndex + 2} must have at least two options.`);
+    const expectedCount = parseExpectedCount(row);
+    const correctIndexes = parseCorrectAnswers(row[state.mapping.correct], options, expectedCount);
+    questions.push({
+      id: newId(),
+      topic,
+      question,
+      options,
+      expectedCount,
+      correctIndexes,
+      explanation: createState.mapping.explanation === undefined ? "" : String(row[createState.mapping.explanation] ?? "").trim()
+    });
+  }
+  return questions;
+}
+
+function makeSets(questions, questionCount, setCount, topics) {
+  const quotas = distributeQuestions(questionCount, topics);
+  const questionsByTopic = new Map();
+  for (const question of questions) {
+    if (!questionsByTopic.has(question.topic)) questionsByTopic.set(question.topic, []);
+    questionsByTopic.get(question.topic).push(question.id);
+  }
+  topics.forEach((topic, index) => {
+    const available = questionsByTopic.get(topic.name)?.length || 0;
+    if (quotas[index] > available) {
+      throw new Error(`“${topic.name}” needs ${quotas[index]} question(s) per set, but the file has only ${available}. Increase its share or add more questions.`);
+    }
+  });
+  return Array.from({ length: setCount }, (_, index) => {
+    const questionIds = [];
+    topics.forEach((topic, topicIndex) => {
+      questionIds.push(...shuffled(questionsByTopic.get(topic.name) || []).slice(0, quotas[topicIndex]));
+    });
+    return { id: newId(), name: `Set ${String(index + 1).padStart(2, "0")}`, questionIds: shuffled(questionIds) };
+  });
+}
+
+async function createExam(event) {
+  event.preventDefault();
+  const errorEl = document.querySelector("#form-error");
+  errorEl.textContent = "";
+  try {
+    createState.name = document.querySelector("#exam-name").value.trim();
+    createState.questionsPerSet = Number(document.querySelector("#questions-per-set").value);
+    createState.setCount = Number(document.querySelector("#set-count").value);
+    if (!createState.name) throw new Error("Enter a name for your exam.");
+    if (!Number.isInteger(createState.questionsPerSet) || createState.questionsPerSet < 1 || createState.questionsPerSet > 500) throw new Error("Questions per set must be between 1 and 500.");
+    if (!Number.isInteger(createState.setCount) || createState.setCount < 1 || createState.setCount > 100) throw new Error("The number of sets must be between 1 and 100.");
+    if (createState.topicTotal !== 100) throw new Error("Topic percentages must add up to exactly 100%.");
+    const questions = buildQuestions();
+    const topics = createState.topics.map(({ name, percent }) => ({ name, percent }));
+    const sets = makeSets(questions, createState.questionsPerSet, createState.setCount, topics);
+    const exam = { id: newId(), name: createState.name, createdAt: Date.now(), questions, sets, topics, attempts: [] };
+    await saveExam(exam);
+    createState = null;
+    notify("Your exam and sets are ready.");
+    setScreen("exam", { examId: exam.id });
+  } catch (error) {
+    errorEl.textContent = error.message;
+  }
+}
+
+async function renderExamDashboard(examId) {
+  const exam = (await allExams()).find((item) => item.id === examId);
+  if (!exam) return setScreen("home");
+  const completed = exam.attempts.filter((attempt) => attempt.status === "completed");
+  const scores = completed.map((attempt) => attempt.score);
+  const avg = Math.round(average(scores));
+  const best = scores.length ? Math.max(...scores) : 0;
+  const chartItems = completed.slice().sort((a, b) => a.completedAt - b.completedAt);
+  const maxScore = 100;
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="home">← All exams</button> <span> / ${escapeHtml(exam.name)}</span></div>
+    <div class="page-heading"><div><div class="eyebrow">Exam dashboard</div><h1>${escapeHtml(exam.name)}</h1><p class="subheading">${exam.questions.length} questions across ${exam.topics.length} topics · created ${formatDate(exam.createdAt)}</p></div></div>
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">Total runs</div><strong>${exam.attempts.length}</strong><small>${completed.length} completed</small></div>
+      <div class="stat-card"><div class="stat-label">Average score</div><strong>${completed.length ? `${avg}%` : "—"}</strong><small>Across completed runs</small></div>
+      <div class="stat-card"><div class="stat-label">Best result</div><strong>${completed.length ? `${best}%` : "—"}</strong><small>${completed.length ? "Keep it up" : "Your first run awaits"}</small></div>
+      <div class="stat-card"><div class="stat-label">Question sets</div><strong>${exam.sets.length}</strong><small>${exam.sets[0]?.questionIds.length || 0} questions per set</small></div>
+    </div>
+    <div class="dashboard-columns">
+      <section class="panel"><div class="panel-heading"><div><h2>Score over time</h2><p>Your completed exam runs, from oldest to newest</p></div>${completed.length ? `<span class="tag">${completed.length} runs</span>` : ""}</div>
+        <div class="chart">${chartItems.length ? chartItems.map((attempt, index) => `<div class="chart-item" title="Run ${index + 1}: ${attempt.score}%"><div class="chart-bar-wrap"><div class="chart-bar" style="height:${Math.max(4, Math.min(100, attempt.score / maxScore * 100))}%"><span class="chart-value">${attempt.score}%</span></div></div><span class="chart-label">Run ${index + 1}</span></div>`).join("") : `<div class="chart-empty">Complete your first set to see your progress here.</div>`}</div>
+      </section>
+      <section class="panel"><div class="panel-heading"><div><h2>Recent activity</h2><p>Latest attempts for this exam</p></div></div><div class="history-list">${exam.attempts.length ? exam.attempts.slice().sort((a, b) => (b.completedAt || b.startedAt) - (a.completedAt || a.startedAt)).slice(0, 5).map((attempt) => `<div class="history-row"><div><strong>${escapeHtml(attempt.setName)}</strong><br><span>${formatDate(attempt.completedAt || attempt.startedAt)} · ${attempt.status === "completed" ? "Completed" : "In progress"}</span></div><strong>${attempt.status === "completed" ? `${attempt.score}%` : "—"}</strong></div>`).join("") : `<div class="chart-empty">No attempts yet. Pick a set to begin.</div>`}</div></section>
+    </div>
+    <div class="section-label"><h2>Practice sets</h2><span class="muted">Choose a set to start or resume</span></div>
+    <div class="set-list">${exam.sets.map((set) => {
+      const attempts = exam.attempts.filter((attempt) => attempt.setId === set.id);
+      const draft = attempts.find((attempt) => attempt.status === "inProgress");
+      const done = attempts.filter((attempt) => attempt.status === "completed");
+      return `<article class="set-card"><div class="set-info"><h3>${escapeHtml(set.name)}</h3><p>${set.questionIds.length} questions · ${done.length} completed run${done.length === 1 ? "" : "s"}</p></div><div class="set-actions"><span class="set-run-meta">${draft ? `Question ${(draft.currentIndex || 0) + 1} in progress` : done.length ? `Best ${Math.max(...done.map((attempt) => attempt.score))}%` : "Ready when you are"}</span><button class="button button-primary" data-action="${draft ? "resume" : "start"}" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" ${draft ? `data-attempt-id="${escapeHtml(draft.id)}"` : ""}>${draft ? "Resume" : "Start set"} →</button></div></article>`;
+    }).join("")}</div>`;
+}
+
+async function findExam(examId) {
+  return (await allExams()).find((exam) => exam.id === examId);
+}
+
+async function beginAttempt(examId, setId, attemptId = null) {
+  const exam = await findExam(examId);
+  if (!exam) throw new Error("This exam could not be found.");
+  const set = exam.sets.find((item) => item.id === setId);
+  if (!set) throw new Error("This question set could not be found.");
+  let attempt = attemptId ? exam.attempts.find((item) => item.id === attemptId) : null;
+  if (!attempt) {
+    attempt = { id: newId(), setId, setName: set.name, status: "inProgress", startedAt: Date.now(), currentIndex: 0, answers: {} };
+    exam.attempts.push(attempt);
+    await saveExam(exam);
+  }
+  activeAttempt = { exam, set, attempt };
+  setScreen("run");
+}
+
+async function persistDraft() {
+  const { exam, attempt } = activeAttempt;
+  const index = exam.attempts.findIndex((item) => item.id === attempt.id);
+  if (index < 0) throw new Error("This attempt is no longer available.");
+  exam.attempts[index] = attempt;
+  await saveExam(exam);
+}
+
+async function renderRun() {
+  if (!activeAttempt) return setScreen("home");
+  const { exam, set, attempt } = activeAttempt;
+  const index = Math.min(attempt.currentIndex || 0, set.questionIds.length - 1);
+  const questionId = set.questionIds[index];
+  const question = exam.questions.find((item) => item.id === questionId);
+  if (!question) throw new Error("A question in this set could not be found.");
+  const selected = attempt.answers[question.id] || [];
+  const last = index === set.questionIds.length - 1;
+  app.innerHTML = `
+    <div class="question-shell">
+      <div class="exam-topline"><button class="button button-quiet" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← Exit practice</button><span>${escapeHtml(set.name)} · ${set.questionIds.length} questions</span></div>
+      <div class="progress-track"><div class="progress-fill" style="width:${(index + 1) / set.questionIds.length * 100}%"></div></div>
+      <div class="exam-topline"><span>Question ${index + 1} of ${set.questionIds.length}</span><span class="tag">Saved on this device</span></div>
+      <article class="question-card"><span class="question-topic">${escapeHtml(question.topic)}</span><h1>${escapeHtml(question.question)}</h1>
+        <p class="question-instruction">Select ${question.expectedCount === 1 ? "one answer" : `${question.expectedCount} answers`} to continue.</p>
+        <div class="option-list">${question.options.map((option, optionIndex) => `<button class="option-button ${selected.includes(optionIndex) ? "selected" : ""}" data-action="toggle-answer" data-option-index="${optionIndex}" aria-pressed="${selected.includes(optionIndex)}"><span class="option-letter">${String.fromCharCode(65 + optionIndex)}</span><span>${escapeHtml(option)}</span></button>`).join("")}</div>
+      </article>
+      <div class="exam-controls"><button class="button button-secondary" data-action="previous" ${index === 0 ? "disabled" : ""}>← Previous</button><span class="selection-note">${selected.length} of ${question.expectedCount} selected</span>${last ? `<button class="button button-primary" data-action="submit" ${selected.length !== question.expectedCount ? "disabled" : ""}>Submit exam ✓</button>` : `<button class="button button-primary" data-action="next" ${selected.length !== question.expectedCount ? "disabled" : ""}>Next question →</button>`}</div>
+    </div>`;
+}
+
+function isCorrect(question, selected) {
+  if (!selected || selected.length !== question.correctIndexes.length) return false;
+  return question.correctIndexes.every((index) => selected.includes(index));
+}
+
+async function submitAttempt() {
+  const { exam, set, attempt } = activeAttempt;
+  const unanswered = set.questionIds.find((questionId) => (attempt.answers[questionId] || []).length !== exam.questions.find((question) => question.id === questionId).expectedCount);
+  if (unanswered) return notify("Answer every question before submitting.");
+  const correctCount = set.questionIds.filter((questionId) => {
+    const question = exam.questions.find((item) => item.id === questionId);
+    return isCorrect(question, attempt.answers[questionId]);
+  }).length;
+  attempt.status = "completed";
+  attempt.correctCount = correctCount;
+  attempt.score = Math.round((correctCount / set.questionIds.length) * 100);
+  attempt.completedAt = Date.now();
+  await persistDraft();
+  setScreen("result", { examId: exam.id, attemptId: attempt.id });
+}
+
+async function renderResult(examId, attemptId) {
+  const exam = await findExam(examId);
+  const attempt = exam?.attempts.find((item) => item.id === attemptId);
+  if (!exam || !attempt || attempt.status !== "completed") return setScreen("home");
+  const set = exam.sets.find((item) => item.id === attempt.setId);
+  const wrongCount = set.questionIds.length - attempt.correctCount;
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← ${escapeHtml(exam.name)}</button> <span> / Results</span></div>
+    <section class="result-hero"><div><div class="eyebrow">Exam complete · ${escapeHtml(set.name)}</div><h1>${attempt.score >= 70 ? "Nice work!" : "Keep building momentum."}</h1><p>You got ${attempt.correctCount} of ${set.questionIds.length} questions correct.</p></div><div class="result-score"><strong>${attempt.score}%</strong><span>YOUR SCORE</span></div></section>
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">Correct answers</div><strong>${attempt.correctCount}<small> / ${set.questionIds.length}</small></strong></div>
+      <div class="stat-card"><div class="stat-label">Questions to review</div><strong>${wrongCount}</strong><small>${wrongCount ? "Review and learn from these" : "Perfect run — well done!"}</small></div>
+      <div class="stat-card"><div class="stat-label">Completed</div><strong style="font-size:17px">${formatDate(attempt.completedAt)}</strong><small>${new Date(attempt.completedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</small></div>
+      <div class="stat-card"><div class="stat-label">Exam average</div><strong>${Math.round(average(exam.attempts.filter((item) => item.status === "completed").map((item) => item.score)))}%</strong><small>Across all completed runs</small></div>
+    </div>
+    <div class="result-actions"><button class="button button-primary" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">Back to exam dashboard</button>${wrongCount ? `<button class="button button-secondary" data-action="review" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}">Review ${wrongCount} incorrect answer${wrongCount === 1 ? "" : "s"} →</button>` : ""}<button class="button button-quiet" data-action="start" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(attempt.setId)}">Try this set again</button></div>`;
+}
+
+async function renderReview(examId, attemptId) {
+  const exam = await findExam(examId);
+  const attempt = exam?.attempts.find((item) => item.id === attemptId);
+  if (!exam || !attempt) return setScreen("home");
+  const set = exam.sets.find((item) => item.id === attempt.setId);
+  const wrong = set.questionIds.map((id) => exam.questions.find((question) => question.id === id))
+    .filter((question) => !isCorrect(question, attempt.answers[question.id]));
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="result" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}">← Exam summary</button> <span> / Answer review</span></div>
+    <div class="page-heading"><div><div class="eyebrow">${escapeHtml(set.name)} · ${wrong.length} to review</div><h1>Learn from each answer.</h1><p class="subheading">Compare your response with the correct answer and the original explanation.</p></div></div>
+    ${wrong.length ? wrong.map((question) => {
+      const selected = attempt.answers[question.id] || [];
+      return `<article class="wrong-question"><span class="question-topic">${escapeHtml(question.topic)}</span><h3>${escapeHtml(question.question)}</h3>
+        <p class="answer-line answer-wrong"><strong>Your answer:</strong> ${selected.length ? selected.map((index) => `${String.fromCharCode(65 + index)}. ${escapeHtml(question.options[index])}`).join("; ") : "No answer"}</p>
+        <p class="answer-line answer-right"><strong>Correct answer:</strong> ${question.correctIndexes.map((index) => `${String.fromCharCode(65 + index)}. ${escapeHtml(question.options[index])}`).join("; ")}</p>
+        ${question.explanation ? `<div class="explanation"><strong>Explanation</strong><br>${escapeHtml(question.explanation)}</div>` : ""}</article>`;
+    }).join("") : `<section class="empty-state"><div class="empty-art">✓</div><h2>Nothing to review</h2><p>You answered every question correctly.</p></section>`}
+    <button class="button button-primary" data-action="result" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}">Back to summary</button>`;
+}
+
+function selectMapValue(key, value) {
+  if (value === "") delete createState.mapping[key];
+  else createState.mapping[key] = Number(value);
+  if (key === "topic") setTopicList();
+}
+
+app.addEventListener("change", async (event) => {
+  const target = event.target;
+  try {
+    if (target.id === "question-file" && target.files?.[0]) {
+      createState = { ...(createState || {}), fileName: target.files[0].name, name: document.querySelector("#exam-name")?.value || "" };
+      try {
+        await readWorkbook(target.files[0]);
+        renderCreate();
+      } catch (error) {
+        createState = null;
+        app.innerHTML = `<div class="breadcrumb"><button data-action="home">← Dashboard</button> <span> / Create exam</span></div><section class="empty-state"><div class="empty-art">!</div><h2>Could not read this spreadsheet</h2><p>${escapeHtml(error.message)}</p><button class="button button-secondary" data-action="create">Try another file</button></section>`;
+      }
+    } else if (target.matches("[data-map]")) {
+      selectMapValue(target.dataset.map, target.value);
+      renderCreate();
+    } else if (target.id === "sheet-select") {
+      loadSheet(Number(target.value));
+      renderCreate();
+    } else if (target.id === "count-mode") {
+      createState.countMode = target.value;
+      if (target.value === "constant" && !createState.countConstant) createState.countConstant = 1;
+      renderCreate();
+    } else if (target.id === "count-constant") {
+      createState.countConstant = Number(target.value);
+    } else if (target.id === "option-delimiter") {
+      createState.delimiter = target.value;
+    } else if (target.matches("[data-option-column]")) {
+      const column = Number(target.dataset.optionColumn);
+      const selected = new Set(createState.optionColumns || []);
+      if (target.checked) selected.add(column);
+      else selected.delete(column);
+      createState.optionColumns = [...selected].sort((a, b) => a - b);
+    } else if (target.matches("[data-topic-index]")) {
+      createState.topics[Number(target.dataset.topicIndex)].percent = Number(target.value);
+      updateTopicSummary();
+    }
+  } catch (error) {
+    notify(error.message);
+  }
+});
+
+app.addEventListener("input", (event) => {
+  if (!createState) return;
+  if (event.target.id === "exam-name") createState.name = event.target.value;
+  if (event.target.id === "questions-per-set") createState.questionsPerSet = event.target.value;
+  if (event.target.id === "set-count") createState.setCount = event.target.value;
+  if (event.target.matches("[data-topic-index]")) {
+    createState.topics[Number(event.target.dataset.topicIndex)].percent = Number(event.target.value);
+    updateTopicSummary();
+  }
+});
+
+app.addEventListener("click", async (event) => {
+  const target = event.target.closest("[data-action], [data-option-mode]");
+  if (!target) return;
+  try {
+    if (target.dataset.optionMode) {
+      createState.optionMode = target.dataset.optionMode;
+      renderCreate();
+      return;
+    }
+    const examId = target.dataset.examId;
+    const setId = target.dataset.setId;
+    switch (target.dataset.action) {
+      case "home": createState = null; activeAttempt = null; setScreen("home"); break;
+      case "create": createState = { fileName: "", rows: [], headers: [], mapping: {}, optionMode: "single", topics: [] }; setScreen("create"); break;
+      case "open-exam": setScreen("exam", { examId }); break;
+      case "exam-dashboard": activeAttempt = null; setScreen("exam", { examId }); break;
+      case "start": await beginAttempt(examId, setId); break;
+      case "resume": await beginAttempt(examId, setId, target.dataset.attemptId); break;
+      case "toggle-answer": {
+        const { exam, set, attempt } = activeAttempt;
+        const question = exam.questions.find((item) => item.id === set.questionIds[attempt.currentIndex]);
+        const optionIndex = Number(target.dataset.optionIndex);
+        const selected = new Set(attempt.answers[question.id] || []);
+        if (selected.has(optionIndex)) selected.delete(optionIndex);
+        else if (selected.size < question.expectedCount) selected.add(optionIndex);
+        else return notify(`Select no more than ${question.expectedCount} answer${question.expectedCount === 1 ? "" : "s"}.`);
+        attempt.answers[question.id] = [...selected].sort((a, b) => a - b);
+        await persistDraft();
+        renderRun();
+        break;
+      }
+      case "previous":
+        if (activeAttempt.attempt.currentIndex > 0) activeAttempt.attempt.currentIndex--;
+        await persistDraft();
+        renderRun();
+        break;
+      case "next": {
+        const { exam, set, attempt } = activeAttempt;
+        const question = exam.questions.find((item) => item.id === set.questionIds[attempt.currentIndex]);
+        if ((attempt.answers[question.id] || []).length !== question.expectedCount) return notify("Select all required answers first.");
+        attempt.currentIndex++;
+        await persistDraft();
+        renderRun();
+        break;
+      }
+      case "submit": await submitAttempt(); break;
+      case "review": setScreen("review", { examId, attemptId: target.dataset.attemptId }); break;
+      case "result": setScreen("result", { examId, attemptId: target.dataset.attemptId }); break;
+    }
+  } catch (error) {
+    console.error(error);
+    notify(error.message || "Something went wrong. Please try again.");
+  }
+});
+
+app.addEventListener("submit", (event) => {
+  if (event.target.id === "create-form") createExam(event);
+});
+
+document.querySelector("#brand-home").addEventListener("click", (event) => {
+  event.preventDefault();
+  createState = null;
+  activeAttempt = null;
+  setScreen("home");
+});
+
+(async function start() {
+  try {
+    db = await openDatabase();
+    await renderHome();
+  } catch (error) {
+    console.error(error);
+    app.innerHTML = `<section class="empty-state"><div class="empty-art">!</div><h2>Browser storage is unavailable</h2><p>${escapeHtml(error.message || "Allow IndexedDB storage for this site and reload to continue.")}</p></section>`;
+  }
+})();
