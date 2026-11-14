@@ -9,6 +9,8 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="styles.css?v=3">
+    <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script defer src="supabase-config.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script defer src="app.js"></script>
   </head>
@@ -19,15 +21,12 @@
           <span class="brand-mark" aria-hidden="true">M</span>
           <span>mockly</span>
         </a>
-        <div class="topbar-right">
-          <span class="storage-badge"><span class="status-dot"></span> Saved on this device</span>
-          <button class="avatar" aria-label="Your profile">J</button>
-        </div>
+        <div class="topbar-right" id="account-controls"></div>
       </header>
       <main id="app" class="main-content" aria-live="polite">
         <div class="loading-state">Loading your exam library…</div>
       </main>
-      <footer class="footer">Your study data stays in this browser.</footer>
+      <footer class="footer">Your study data is stored securely in your Supabase account.</footer>
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </body>

@@ -1,14 +1,16 @@
 const DB_NAME = "mockly-exams";
-const DB_VERSION = 1;
 const STORE = "exams";
 const app = document.querySelector("#app");
 const toast = document.querySelector("#toast");
+const accountControls = document.querySelector("#account-controls");
 
-let db;
+let supabaseClient;
+let currentUser = null;
 let screen = { name: "home" };
 let createState = null;
 let activeAttempt = null;
 let toastTimer;
+let authMode = "signin";
 
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -17,34 +19,107 @@ const newId = () => crypto.randomUUID();
 const average = (values) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
 const formatDate = (value) => new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 
-function openDatabase() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORE)) {
-        request.result.createObjectStore(STORE, { keyPath: "id" });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
 function allExams() {
+  return supabaseClient.from("exams")
+    .select("data")
+    .eq("user_id", currentUser.id)
+    .order("created_at", { ascending: false })
+    .then(({ data, error }) => {
+      if (error) throw error;
+      return data.map((row) => row.data).sort((a, b) => b.createdAt - a.createdAt);
+    });
+}
+
+async function saveExam(exam) {
+  const { error } = await supabaseClient.from("exams").upsert({
+    id: exam.id,
+    user_id: currentUser.id,
+    name: exam.name,
+    data: exam,
+    created_at: new Date(exam.createdAt).toISOString()
+  }, { onConflict: "id" });
+  if (error) throw error;
+  return exam;
+}
+
+function openLegacyDatabase() {
   return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
-    request.onsuccess = () => resolve(request.result.sort((a, b) => b.createdAt - a.createdAt));
+    const request = indexedDB.open(DB_NAME);
+    request.onsuccess = () => {
+      const legacyDb = request.result;
+      if (!legacyDb.objectStoreNames.contains(STORE)) {
+        legacyDb.close();
+        resolve([]);
+        return;
+      }
+      const read = legacyDb.transaction(STORE, "readonly").objectStore(STORE).getAll();
+      read.onsuccess = () => {
+        legacyDb.close();
+        resolve(read.result);
+      };
+      read.onerror = () => {
+        legacyDb.close();
+        reject(read.error);
+      };
+    };
     request.onerror = () => reject(request.error);
   });
 }
 
-function saveExam(exam) {
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE, "readwrite");
-    transaction.objectStore(STORE).put(exam);
-    transaction.oncomplete = () => resolve(exam);
-    transaction.onerror = () => reject(transaction.error);
-  });
+async function importLegacyExams() {
+  const exams = await openLegacyDatabase();
+  if (!exams.length) return notify("No exams were found in this browser.");
+  if (!window.confirm(`Upload ${exams.length} exam${exams.length === 1 ? "" : "s"} from this browser to your Supabase account?`)) return;
+  const rows = exams.map((exam) => ({
+    id: exam.id,
+    user_id: currentUser.id,
+    name: exam.name,
+    data: exam,
+    created_at: new Date(exam.createdAt).toISOString()
+  }));
+  const { error } = await supabaseClient.from("exams").upsert(rows, { onConflict: "id" });
+  if (error) throw error;
+  notify(`${exams.length} exam${exams.length === 1 ? "" : "s"} imported. The originals remain in this browser.`);
+  await renderHome();
+}
+
+function renderAccountControls() {
+  accountControls.innerHTML = currentUser
+    ? `<span class="storage-badge"><span class="status-dot"></span>${escapeHtml(currentUser.email)}</span><button class="button button-quiet" data-action="sign-out">Sign out</button>`
+    : "";
+}
+
+function renderAuth() {
+  accountControls.innerHTML = "";
+  app.innerHTML = `
+    <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Practice with purpose.</h1><p class="subheading">Sign in to access your exams from any device.</p></div></div>
+    <section class="panel form-panel auth-panel">
+      <div class="form-section"><h2>${authMode === "signin" ? "Sign in" : "Create your account"}</h2><p class="field-hint">Your exam data is saved to your private Supabase account.</p></div>
+      <form id="auth-form">
+        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="email" required></label>
+        <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="${authMode === "signin" ? "current-password" : "new-password"}" minlength="6" required></label>
+        <p id="auth-message" class="auth-message" role="status"></p>
+        <div class="form-actions"><button class="button button-primary" type="submit">${authMode === "signin" ? "Sign in" : "Create account"}</button><button class="button button-quiet" type="button" data-action="toggle-auth">${authMode === "signin" ? "Create an account" : "I already have an account"}</button></div>
+      </form>
+    </section>`;
+}
+
+async function handleAuth(event) {
+  event.preventDefault();
+  const email = document.querySelector("#auth-email").value.trim();
+  const password = document.querySelector("#auth-password").value;
+  const message = document.querySelector("#auth-message");
+  message.textContent = "";
+  const { data, error } = authMode === "signin"
+    ? await supabaseClient.auth.signInWithPassword({ email, password })
+    : await supabaseClient.auth.signUp({ email, password });
+  if (error) {
+    message.textContent = error.message;
+    return;
+  }
+  if (authMode === "signup" && !data.session) {
+    message.textContent = "Account created. Check your email to confirm it, then sign in.";
+  }
 }
 
 function notify(message) {
@@ -64,7 +139,7 @@ function setScreen(name, data = {}) {
 }
 
 async function render() {
-  if (!db) return;
+  if (!currentUser) return renderAuth();
   if (screen.name === "home") return renderHome();
   if (screen.name === "create") return renderCreate();
   if (screen.name === "exam") return renderExamDashboard(screen.examId);
@@ -79,11 +154,11 @@ async function renderHome() {
   if (!exams.length) {
     app.innerHTML = `
       <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Practice with purpose.</h1><p class="subheading">Build a question bank, generate balanced exam sets, and see how your scores improve.</p></div></div>
-      <section class="empty-state"><div class="empty-art">✦</div><h2>Your exam library is ready</h2><p>Create your first exam by importing a spreadsheet. Your questions, sets, and results are saved privately on this device.</p><button class="button button-primary" data-action="create"><span class="plus">+</span> Create your first exam</button></section>`;
+      <section class="empty-state"><div class="empty-art">✦</div><h2>Your exam library is ready</h2><p>Create your first exam by importing a spreadsheet. Your questions, sets, and results are saved to your Supabase account.</p><button class="button button-primary" data-action="create"><span class="plus">+</span> Create your first exam</button><button class="button button-secondary" data-action="import-local">Import exams from this device</button></section>`;
     return;
   }
   app.innerHTML = `
-    <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Welcome back.</h1><p class="subheading">Choose an exam to review your progress or continue practicing.</p></div><button class="button button-primary" data-action="create"><span class="plus">+</span> Create new exam</button></div>
+    <div class="page-heading"><div><div class="eyebrow">Your study space</div><h1>Welcome back.</h1><p class="subheading">Choose an exam to review your progress or continue practicing.</p></div><div class="heading-actions"><button class="button button-secondary" data-action="import-local">Import from this device</button><button class="button button-primary" data-action="create"><span class="plus">+</span> Create new exam</button></div></div>
     <div class="section-label"><h2>Your exams</h2><span class="muted">${exams.length} ${exams.length === 1 ? "exam" : "exams"}</span></div>
     <div class="exam-grid">${exams.map((exam) => {
       const completed = exam.attempts.filter((attempt) => attempt.status === "completed");
@@ -423,7 +498,7 @@ async function renderRun() {
     <div class="question-shell">
       <div class="exam-topline"><button class="button button-quiet" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← Exit practice</button><span>${escapeHtml(set.name)} · ${set.questionIds.length} questions</span></div>
       <div class="progress-track"><div class="progress-fill" style="width:${(index + 1) / set.questionIds.length * 100}%"></div></div>
-      <div class="exam-topline"><span>Question ${index + 1} of ${set.questionIds.length}</span><span class="tag">Saved on this device</span></div>
+      <div class="exam-topline"><span>Question ${index + 1} of ${set.questionIds.length}</span><span class="tag">Saved to your account</span></div>
       <article class="question-card"><span class="question-topic">${escapeHtml(question.topic)}</span><h1>${escapeHtml(question.question)}</h1>
         <p class="question-instruction">Select ${question.expectedCount === 1 ? "one answer" : `${question.expectedCount} answers`} to continue.</p>
         <div class="option-list">${question.options.map((option, optionIndex) => `<button class="option-button ${selected.includes(optionIndex) ? "selected" : ""}" data-action="toggle-answer" data-option-index="${optionIndex}" aria-pressed="${selected.includes(optionIndex)}"><span class="option-letter">${String.fromCharCode(65 + optionIndex)}</span><span>${escapeHtml(option)}</span></button>`).join("")}</div>
@@ -629,6 +704,11 @@ app.addEventListener("click", async (event) => {
     switch (target.dataset.action) {
       case "home": createState = null; activeAttempt = null; setScreen("home"); break;
       case "create": createState = { fileName: "", rows: [], headers: [], mapping: {}, optionMode: "single", topics: [] }; setScreen("create"); break;
+      case "import-local": await importLegacyExams(); break;
+      case "toggle-auth":
+        authMode = authMode === "signin" ? "signup" : "signin";
+        renderAuth();
+        break;
       case "open-exam": setScreen("exam", { examId }); break;
       case "exam-dashboard": activeAttempt = null; setScreen("exam", { examId }); break;
       case "start": await beginAttempt(examId, setId); break;
@@ -684,6 +764,22 @@ app.addEventListener("click", async (event) => {
 
 app.addEventListener("submit", (event) => {
   if (event.target.id === "create-form") createExam(event);
+  if (event.target.id === "auth-form") handleAuth(event).catch((error) => {
+    console.error(error);
+    const message = document.querySelector("#auth-message");
+    if (message) message.textContent = error.message || "Authentication failed. Please try again.";
+  });
+});
+
+accountControls.addEventListener("click", async (event) => {
+  if (!event.target.closest('[data-action="sign-out"]')) return;
+  try {
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) throw error;
+  } catch (error) {
+    console.error(error);
+    notify(error.message || "Could not sign out. Please try again.");
+  }
 });
 
 document.querySelector("#brand-home").addEventListener("click", (event) => {
@@ -695,10 +791,37 @@ document.querySelector("#brand-home").addEventListener("click", (event) => {
 
 (async function start() {
   try {
-    db = await openDatabase();
-    await renderHome();
+    if (!window.supabase?.createClient || !window.MOCKLY_SUPABASE_CONFIG?.url || !window.MOCKLY_SUPABASE_CONFIG?.publishableKey) {
+      throw new Error("Supabase is not configured. Check supabase-config.js and your internet connection.");
+    }
+    supabaseClient = window.supabase.createClient(
+      window.MOCKLY_SUPABASE_CONFIG.url,
+      window.MOCKLY_SUPABASE_CONFIG.publishableKey
+    );
+    const { data, error } = await supabaseClient.auth.getSession();
+    if (error) throw error;
+    currentUser = data.session?.user || null;
+    renderAccountControls();
+    supabaseClient.auth.onAuthStateChange((_event, session) => {
+      const previousUserId = currentUser?.id;
+      currentUser = session?.user || null;
+      renderAccountControls();
+      if (previousUserId !== currentUser?.id) {
+        activeAttempt = null;
+        createState = null;
+        screen = { name: "home" };
+        setTimeout(() => {
+          render().catch((renderError) => {
+            console.error(renderError);
+            app.innerHTML = `<section class="empty-state"><div class="empty-art">!</div><h2>Couldn't load your exams</h2><p>${escapeHtml(renderError.message || "An unexpected error occurred.")}</p></section>`;
+          });
+        }, 0);
+      }
+    });
+    if (currentUser) await renderHome();
+    else renderAuth();
   } catch (error) {
     console.error(error);
-    app.innerHTML = `<section class="empty-state"><div class="empty-art">!</div><h2>Browser storage is unavailable</h2><p>${escapeHtml(error.message || "Allow IndexedDB storage for this site and reload to continue.")}</p></section>`;
+    app.innerHTML = `<section class="empty-state"><div class="empty-art">!</div><h2>Could not connect to Supabase</h2><p>${escapeHtml(error.message || "Check your configuration and internet connection, then reload.")}</p></section>`;
   }
 })();

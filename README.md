@@ -10,7 +10,9 @@ Serve this folder with any static web server, then open its `index.html`. For ex
 python3 -m http.server 8000
 ```
 
-Open `http://localhost:8000`. Static hosting and the app have no server or paid service requirement. Question files are processed in the browser and exam data is stored in this browser's IndexedDB; it is not uploaded to a server. Clearing browser/site data removes the saved exams.
+Open `http://localhost:8000`. The app uses Supabase Authentication and the `public.exams` table for accounts and cloud-saved exam data. Set the project URL and publishable key in `supabase-config.js` before deploying. The publishable key is intended for browser use; never put a `service_role` or secret key in this file. Enable Row Level Security and the per-user policies on `public.exams` so each signed-in user can access only their own rows.
+
+Sign up or sign in with email and password. If email confirmation is enabled in Supabase, confirm your address before signing in. Existing exams stored in this browser's IndexedDB are not uploaded automatically: use **Import from this device** after signing in. The import asks for confirmation and leaves the originals in the browser.
 
 The spreadsheet reader (SheetJS) is loaded from jsDelivr, so an internet connection is required to import Excel or CSV files. No spreadsheet contents are sent to the CDN.
 
@@ -36,6 +38,6 @@ Selections, review flags, and in-progress attempts are saved as you go. Mark que
 ## Architecture
 
 - **Frontend:** static HTML, CSS, and vanilla JavaScript
-- **Persistence:** browser IndexedDB
+- **Persistence:** Supabase PostgreSQL with per-user Row Level Security
 - **Spreadsheet parsing:** SheetJS in-browser
 - **Hosting:** any static web host (including free static hosting)
