@@ -71,6 +71,7 @@ async function render() {
   if (screen.name === "run") return renderRun();
   if (screen.name === "result") return renderResult(screen.examId, screen.attemptId);
   if (screen.name === "review") return renderReview(screen.examId, screen.attemptId);
+  if (screen.name === "marked-review") return renderMarkedReview();
 }
 
 async function renderHome() {
@@ -368,7 +369,7 @@ async function renderExamDashboard(examId) {
       <section class="panel"><div class="panel-heading"><div><h2>Score over time</h2><p>Your completed exam runs, from oldest to newest</p></div>${completed.length ? `<span class="tag">${completed.length} runs</span>` : ""}</div>
         <div class="chart">${chartItems.length ? chartItems.map((attempt, index) => `<div class="chart-item" title="Run ${index + 1}: ${attempt.score}%"><div class="chart-bar-wrap"><div class="chart-bar" style="height:${Math.max(4, Math.min(100, attempt.score / maxScore * 100))}%"><span class="chart-value">${attempt.score}%</span></div></div><span class="chart-label">Run ${index + 1}</span></div>`).join("") : `<div class="chart-empty">Complete your first set to see your progress here.</div>`}</div>
       </section>
-      <section class="panel"><div class="panel-heading"><div><h2>Recent activity</h2><p>Latest attempts for this exam</p></div></div><div class="history-list">${exam.attempts.length ? exam.attempts.slice().sort((a, b) => (b.completedAt || b.startedAt) - (a.completedAt || a.startedAt)).slice(0, 5).map((attempt) => `<div class="history-row"><div><strong>${escapeHtml(attempt.setName)}</strong><br><span>${formatDate(attempt.completedAt || attempt.startedAt)} · ${attempt.status === "completed" ? "Completed" : "In progress"}</span></div><strong>${attempt.status === "completed" ? `${attempt.score}%` : "—"}</strong></div>`).join("") : `<div class="chart-empty">No attempts yet. Pick a set to begin.</div>`}</div></section>
+      <section class="panel"><div class="panel-heading"><div><h2>Recent activity</h2><p>Open a completed attempt to review its stats</p></div></div><div class="history-list">${exam.attempts.length ? exam.attempts.slice().sort((a, b) => (b.completedAt || b.startedAt) - (a.completedAt || a.startedAt)).slice(0, 5).map((attempt) => `<${attempt.status === "completed" ? "button" : "div"}${attempt.status === "completed" ? ` type="button" data-action="result" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}" aria-label="View ${escapeHtml(attempt.setName)} results"` : ""} class="history-row"><div><strong>${escapeHtml(attempt.setName)}</strong><br><span>${formatDate(attempt.completedAt || attempt.startedAt)} · ${attempt.status === "completed" ? "Completed" : "In progress"}</span></div><strong>${attempt.status === "completed" ? `${attempt.score}%` : "—"}</strong></${attempt.status === "completed" ? "button" : "div"}>`).join("") : `<div class="chart-empty">No attempts yet. Pick a set to begin.</div>`}</div></section>
     </div>
     <div class="section-label"><h2>Practice sets</h2><span class="muted">Choose a set to start or resume</span></div>
     <div class="set-list">${exam.sets.map((set) => {
@@ -376,7 +377,8 @@ async function renderExamDashboard(examId) {
       const draft = attempts.find((attempt) => attempt.status === "inProgress");
       const done = attempts.filter((attempt) => attempt.status === "completed");
       return `<article class="set-card"><div class="set-info"><h3>${escapeHtml(set.name)}</h3><p>${set.questionIds.length} questions · ${done.length} completed run${done.length === 1 ? "" : "s"}</p></div><div class="set-actions"><span class="set-run-meta">${draft ? `Question ${(draft.currentIndex || 0) + 1} in progress` : done.length ? `Best ${Math.max(...done.map((attempt) => attempt.score))}%` : "Ready when you are"}</span><button class="button button-primary" data-action="${draft ? "resume" : "start"}" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" ${draft ? `data-attempt-id="${escapeHtml(draft.id)}"` : ""}>${draft ? "Resume" : "Start set"} →</button></div></article>`;
-    }).join("")}</div>`;
+    }).join("")}</div>
+    ${renderTopicStats("Overall performance by topic", getOverallTopicStats(exam), "Across all completed attempts")}`;
 }
 
 async function findExam(examId) {
@@ -390,10 +392,11 @@ async function beginAttempt(examId, setId, attemptId = null) {
   if (!set) throw new Error("This question set could not be found.");
   let attempt = attemptId ? exam.attempts.find((item) => item.id === attemptId) : null;
   if (!attempt) {
-    attempt = { id: newId(), setId, setName: set.name, status: "inProgress", startedAt: Date.now(), currentIndex: 0, answers: {} };
+    attempt = { id: newId(), setId, setName: set.name, status: "inProgress", startedAt: Date.now(), currentIndex: 0, answers: {}, reviewQuestionIds: [] };
     exam.attempts.push(attempt);
     await saveExam(exam);
   }
+  if (!Array.isArray(attempt.reviewQuestionIds)) attempt.reviewQuestionIds = [];
   activeAttempt = { exam, set, attempt };
   setScreen("run");
 }
@@ -415,6 +418,7 @@ async function renderRun() {
   if (!question) throw new Error("A question in this set could not be found.");
   const selected = attempt.answers[question.id] || [];
   const last = index === set.questionIds.length - 1;
+  const markedForReview = (attempt.reviewQuestionIds || []).includes(question.id);
   app.innerHTML = `
     <div class="question-shell">
       <div class="exam-topline"><button class="button button-quiet" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← Exit practice</button><span>${escapeHtml(set.name)} · ${set.questionIds.length} questions</span></div>
@@ -424,7 +428,7 @@ async function renderRun() {
         <p class="question-instruction">Select ${question.expectedCount === 1 ? "one answer" : `${question.expectedCount} answers`} to continue.</p>
         <div class="option-list">${question.options.map((option, optionIndex) => `<button class="option-button ${selected.includes(optionIndex) ? "selected" : ""}" data-action="toggle-answer" data-option-index="${optionIndex}" aria-pressed="${selected.includes(optionIndex)}"><span class="option-letter">${String.fromCharCode(65 + optionIndex)}</span><span>${escapeHtml(option)}</span></button>`).join("")}</div>
       </article>
-      <div class="exam-controls"><button class="button button-secondary" data-action="previous" ${index === 0 ? "disabled" : ""}>← Previous</button><span class="selection-note">${selected.length} of ${question.expectedCount} selected</span>${last ? `<button class="button button-primary" data-action="submit" ${selected.length !== question.expectedCount ? "disabled" : ""}>Submit exam ✓</button>` : `<button class="button button-primary" data-action="next" ${selected.length !== question.expectedCount ? "disabled" : ""}>Next question →</button>`}</div>
+      <div class="exam-controls"><button class="button button-secondary" data-action="previous" ${index === 0 ? "disabled" : ""}>← Previous</button><label class="review-checkbox"><input type="checkbox" data-review-question ${markedForReview ? "checked" : ""}> <span>Mark for review</span></label><span class="selection-note">${selected.length} of ${question.expectedCount} selected</span>${activeAttempt.returnToMarked ? `<button class="button button-quiet" data-action="review-marked">Marked questions</button>` : ""}${last ? `<button class="button button-secondary" data-action="marked-review">Review (${(attempt.reviewQuestionIds || []).length})</button><button class="button button-primary" data-action="submit" ${selected.length !== question.expectedCount ? "disabled" : ""}>Submit exam ✓</button>` : `<button class="button button-primary" data-action="next" ${selected.length !== question.expectedCount ? "disabled" : ""}>Next question →</button>`}</div>
     </div>`;
 }
 
@@ -460,11 +464,68 @@ async function renderResult(examId, attemptId) {
     <section class="result-hero"><div><div class="eyebrow">Exam complete · ${escapeHtml(set.name)}</div><h1>${attempt.score >= 70 ? "Nice work!" : "Keep building momentum."}</h1><p>You got ${attempt.correctCount} of ${set.questionIds.length} questions correct.</p></div><div class="result-score"><strong>${attempt.score}%</strong><span>YOUR SCORE</span></div></section>
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-label">Correct answers</div><strong>${attempt.correctCount}<small> / ${set.questionIds.length}</small></strong></div>
-      <div class="stat-card"><div class="stat-label">Questions to review</div><strong>${wrongCount}</strong><small>${wrongCount ? "Review and learn from these" : "Perfect run — well done!"}</small></div>
+      <div class="stat-card"><div class="stat-label">Marked for review</div><strong>${(attempt.reviewQuestionIds || []).length}</strong><small>${wrongCount} incorrect answer${wrongCount === 1 ? "" : "s"} in this run</small></div>
       <div class="stat-card"><div class="stat-label">Completed</div><strong style="font-size:17px">${formatDate(attempt.completedAt)}</strong><small>${new Date(attempt.completedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</small></div>
       <div class="stat-card"><div class="stat-label">Exam average</div><strong>${Math.round(average(exam.attempts.filter((item) => item.status === "completed").map((item) => item.score)))}%</strong><small>Across all completed runs</small></div>
     </div>
+    ${renderTopicStats("Performance by topic and review status", getAttemptTopicStats(exam, set, attempt), "Review-marked and unmarked questions are scored separately")}
     <div class="result-actions"><button class="button button-primary" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">Back to exam dashboard</button>${wrongCount ? `<button class="button button-secondary" data-action="review" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}">Review ${wrongCount} incorrect answer${wrongCount === 1 ? "" : "s"} →</button>` : ""}<button class="button button-quiet" data-action="start" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(attempt.setId)}">Try this set again</button></div>`;
+}
+
+function getAttemptTopicStats(exam, set, attempt) {
+  const stats = new Map();
+  const markedIds = new Set(attempt.reviewQuestionIds || []);
+  for (const questionId of set.questionIds) {
+    const question = exam.questions.find((item) => item.id === questionId);
+    if (!question) continue;
+    if (!stats.has(question.topic)) stats.set(question.topic, { topic: question.topic, total: 0, correct: 0, marked: 0, markedCorrect: 0, unmarked: 0, unmarkedCorrect: 0 });
+    const topic = stats.get(question.topic);
+    const correct = isCorrect(question, attempt.answers[question.id]);
+    topic.total++;
+    topic.correct += Number(correct);
+    if (markedIds.has(question.id)) {
+      topic.marked++;
+      topic.markedCorrect += Number(correct);
+    } else {
+      topic.unmarked++;
+      topic.unmarkedCorrect += Number(correct);
+    }
+  }
+  return [...stats.values()].sort((a, b) => a.topic.localeCompare(b.topic));
+}
+
+function getOverallTopicStats(exam) {
+  const stats = new Map();
+  for (const attempt of exam.attempts.filter((item) => item.status === "completed")) {
+    const set = exam.sets.find((item) => item.id === attempt.setId);
+    if (!set) continue;
+    for (const row of getAttemptTopicStats(exam, set, attempt)) {
+      if (!stats.has(row.topic)) stats.set(row.topic, { topic: row.topic, total: 0, correct: 0, marked: 0, markedCorrect: 0, unmarked: 0, unmarkedCorrect: 0 });
+      const total = stats.get(row.topic);
+      for (const key of ["total", "correct", "marked", "markedCorrect", "unmarked", "unmarkedCorrect"]) total[key] += row[key];
+    }
+  }
+  return [...stats.values()].sort((a, b) => a.topic.localeCompare(b.topic));
+}
+
+function scoreLabel(correct, total) {
+  return total ? `${Math.round(correct / total * 100)}% (${correct}/${total})` : "—";
+}
+
+function renderTopicStats(title, stats, description) {
+  return `<section class="panel topic-stats"><div class="panel-heading"><div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(description)}</p></div></div>${stats.length ? `<div class="table-scroll"><table class="topic-table"><thead><tr><th>Topic</th><th>Score</th><th>Marked for review</th><th>Score on marked</th><th>Not marked for review</th><th>Score on not marked</th></tr></thead><tbody>${stats.map((row) => `<tr><td>${escapeHtml(row.topic)}</td><td>${scoreLabel(row.correct, row.total)}</td><td>${row.marked}</td><td>${scoreLabel(row.markedCorrect, row.marked)}</td><td>${row.unmarked}</td><td>${scoreLabel(row.unmarkedCorrect, row.unmarked)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="chart-empty">Complete an exam set to see topic statistics.</div>`}</section>`;
+}
+
+function renderMarkedReview() {
+  if (!activeAttempt) return setScreen("home");
+  const { exam, set, attempt } = activeAttempt;
+  const markedIds = new Set(attempt.reviewQuestionIds || []);
+  const marked = set.questionIds.map((id, index) => ({ question: exam.questions.find((item) => item.id === id), index }))
+    .filter(({ question }) => question && markedIds.has(question.id));
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="return-to-exam">← Back to exam</button> <span> / Marked questions</span></div>
+    <div class="page-heading"><div><div class="eyebrow">${escapeHtml(set.name)} · ${marked.length} marked</div><h1>Questions to review.</h1><p class="subheading">Choose a question to return to it in your exam.</p></div></div>
+    ${marked.length ? `<div class="marked-question-list">${marked.map(({ question, index }) => `<button class="marked-question" data-action="jump-to-question" data-question-index="${index}"><span class="question-topic">${escapeHtml(question.topic)}</span><strong>Question ${index + 1}</strong><span>${escapeHtml(question.question)}</span><span class="marked-question-arrow">Review →</span></button>`).join("")}</div>` : `<section class="empty-state"><div class="empty-art">✓</div><h2>No questions marked</h2><p>Return to the exam and use “Mark for review” beside the navigation buttons.</p></section>`}`;
 }
 
 async function renderReview(examId, attemptId) {
@@ -496,7 +557,16 @@ function selectMapValue(key, value) {
 app.addEventListener("change", async (event) => {
   const target = event.target;
   try {
-    if (target.id === "question-file" && target.files?.[0]) {
+    if (target.matches("[data-review-question]") && activeAttempt) {
+      const { set, attempt } = activeAttempt;
+      const questionId = set.questionIds[attempt.currentIndex];
+      const reviewIds = new Set(attempt.reviewQuestionIds || []);
+      if (target.checked) reviewIds.add(questionId);
+      else reviewIds.delete(questionId);
+      attempt.reviewQuestionIds = [...reviewIds];
+      await persistDraft();
+      renderRun();
+    } else if (target.id === "question-file" && target.files?.[0]) {
       createState = { ...(createState || {}), fileName: target.files[0].name, name: document.querySelector("#exam-name")?.value || "" };
       try {
         await readWorkbook(target.files[0]);
@@ -593,6 +663,18 @@ app.addEventListener("click", async (event) => {
       case "submit": await submitAttempt(); break;
       case "review": setScreen("review", { examId, attemptId: target.dataset.attemptId }); break;
       case "result": setScreen("result", { examId, attemptId: target.dataset.attemptId }); break;
+      case "marked-review": activeAttempt.returnToMarked = false; setScreen("marked-review"); break;
+      case "review-marked": activeAttempt.returnToMarked = false; setScreen("marked-review"); break;
+      case "jump-to-question":
+        activeAttempt.attempt.currentIndex = Number(target.dataset.questionIndex);
+        activeAttempt.returnToMarked = true;
+        await persistDraft();
+        setScreen("run");
+        break;
+      case "return-to-exam":
+        activeAttempt.returnToMarked = false;
+        setScreen("run");
+        break;
     }
   } catch (error) {
     console.error(error);

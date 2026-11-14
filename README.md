@@ -31,7 +31,7 @@ Header names such as `Topic`, `Question`, `Options`, `Correct Answer`, and `Expl
 
 Set the number of questions and sets, then assign a percentage to each topic (the total must be 100%). Each set gets the requested distribution using largest-remainder rounding; questions are sampled without duplicates within that set and can recur across sets. Every set must have enough questions available for its topic quota.
 
-Selections and in-progress attempts are saved as you go. Completed attempts show the score, history, and progress chart; incorrect answers link to the original explanation and correct answer.
+Selections, review flags, and in-progress attempts are saved as you go. Mark questions during a set, open the marked-question list from the final question, and jump back to any marked question before submitting. Completed attempts show the score and per-topic performance split by marked and unmarked questions. The exam dashboard also shows cumulative topic stats, and completed recent-activity entries open their attempt results. Incorrect answers link to the original explanation and correct answer.
 
 ## Architecture
 
