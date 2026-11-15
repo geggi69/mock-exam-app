@@ -148,6 +148,7 @@ async function render() {
   if (screen.name === "home") return renderHome();
   if (screen.name === "create") return renderCreate();
   if (screen.name === "exam") return renderExamDashboard(screen.examId);
+  if (screen.name === "set-coverage") return renderSetCoverage(screen.examId, screen.setId);
   if (screen.name === "run") return renderRun();
   if (screen.name === "result") return renderResult(screen.examId, screen.attemptId);
   if (screen.name === "review") return renderReview(screen.examId, screen.attemptId);
@@ -440,17 +441,19 @@ async function renderExamDashboard(examId) {
   const chartItems = completed.slice().sort((a, b) => a.completedAt - b.completedAt);
   const maxScore = 100;
   const passScore = getPassingScore(exam);
-  const questionsPerSet = exam.sets[0]?.questionIds.length || 0;
+  const setSizes = exam.sets.map((set) => set.questionIds.length);
+  const questionsPerSet = setSizes[0] || 0;
+  const hasVaryingSetSizes = setSizes.some((size) => size !== questionsPerSet);
   const requiredCorrect = getRequiredCorrect(questionsPerSet, passScore);
   app.innerHTML = `
     <div class="breadcrumb"><button data-action="home">← All exams</button> <span> / ${escapeHtml(exam.name)}</span></div>
-    <div class="page-heading"><div><div class="eyebrow">Exam dashboard</div><h1>${escapeHtml(exam.name)}</h1><p class="subheading">${exam.questions.length} questions across ${exam.topics.length} topics · created ${formatDate(exam.createdAt)}</p></div></div>
+    <div class="page-heading"><div><div class="eyebrow">Exam dashboard</div><h1>${escapeHtml(exam.name)}</h1><p class="subheading">${exam.questions.length} questions across ${exam.topics.length} topics · created ${formatDate(exam.createdAt)}</p></div><div class="heading-actions"><button class="button button-secondary" data-action="set-coverage" data-exam-id="${escapeHtml(exam.id)}" data-set-id="all">Question coverage</button></div></div>
     <div class="stats-grid exam-stats-grid">
       <div class="stat-card"><div class="stat-label">Total runs</div><strong>${exam.attempts.length}</strong><small>${completed.length} completed</small></div>
       <div class="stat-card"><div class="stat-label">Average score</div><strong>${completed.length ? `${avg}%` : "—"}</strong><small>Across completed runs</small></div>
       <div class="stat-card"><div class="stat-label">Best result</div><strong>${completed.length ? `${best}%` : "—"}</strong><small>${completed.length ? "Keep it up" : "Your first run awaits"}</small></div>
-      <div class="stat-card"><div class="stat-label">Question sets</div><strong>${exam.sets.length}</strong><small>${questionsPerSet} questions per set</small></div>
-      <div class="stat-card"><div class="stat-label">Passing score</div><strong>${passScore}%</strong><small>Need ${requiredCorrect} of ${questionsPerSet} correct per set</small></div>
+      <div class="stat-card"><div class="stat-label">Question sets</div><strong>${exam.sets.length}</strong><small>${hasVaryingSetSizes ? "Question count varies by set" : `${questionsPerSet} questions per set`}</small></div>
+      <div class="stat-card"><div class="stat-label">Passing score</div><strong>${passScore}%</strong><small>${hasVaryingSetSizes ? "Correct-answer target varies by set" : `Need ${requiredCorrect} of ${questionsPerSet} correct per set`}</small></div>
     </div>
     <div class="dashboard-columns">
       <section class="panel"><div class="panel-heading"><div><h2>Score over time</h2><p>Your completed exam runs, from oldest to newest</p></div>${completed.length ? `<span class="tag">${completed.length} runs</span>` : ""}</div>
@@ -471,13 +474,64 @@ async function renderExamDashboard(examId) {
       const attempts = exam.attempts.filter((attempt) => attempt.setId === set.id);
       const draft = attempts.find((attempt) => attempt.status === "inProgress");
       const done = attempts.filter((attempt) => attempt.status === "completed");
-      return `<article class="set-card"><div class="set-info"><h3>${escapeHtml(set.name)}</h3><p>${set.questionIds.length} questions · ${done.length} completed run${done.length === 1 ? "" : "s"}</p></div><div class="set-actions"><span class="set-run-meta">${draft ? `Question ${(draft.currentIndex || 0) + 1} in progress` : done.length ? `Best ${Math.max(...done.map((attempt) => attempt.score))}%` : "Ready when you are"}</span><button class="button button-primary" data-action="${draft ? "resume" : "start"}" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" ${draft ? `data-attempt-id="${escapeHtml(draft.id)}"` : ""}>${draft ? "Resume" : "Start set"} →</button></div></article>`;
+      return `<article class="set-card" data-action="set-coverage" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" title="View questions in ${escapeHtml(set.name)}"><div class="set-info"><h3>${escapeHtml(set.name)}</h3><p>${set.questionIds.length} questions · ${done.length} completed run${done.length === 1 ? "" : "s"}</p></div><div class="set-actions"><span class="set-run-meta">${draft ? `Question ${(draft.currentIndex || 0) + 1} in progress` : done.length ? `Best ${Math.max(...done.map((attempt) => attempt.score))}%` : "Ready when you are"}</span><button class="button button-primary" data-action="${draft ? "resume" : "start"}" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" ${draft ? `data-attempt-id="${escapeHtml(draft.id)}"` : ""}>${draft ? "Resume" : "Start set"} →</button></div></article>`;
     }).join("")}</div>
     ${renderTopicStats("Overall performance by topic", getOverallTopicStats(exam), "Across all completed attempts", passScore)}`;
 }
 
+async function renderSetCoverage(examId, setId) {
+  const exam = await findExam(examId);
+  if (!exam) return setScreen("home");
+  const selectedSet = setId && setId !== "all" ? exam.sets.find((set) => set.id === setId) : null;
+  if (setId && setId !== "all" && !selectedSet) return setScreen("exam", { examId });
+  const memberships = new Map();
+  for (const set of exam.sets) {
+    for (const questionId of set.questionIds) {
+      if (!memberships.has(questionId)) memberships.set(questionId, []);
+      memberships.get(questionId).push(set.name);
+    }
+  }
+  const unassigned = exam.questions.filter((question) => !memberships.has(question.id));
+  const selectedQuestionIds = selectedSet ? new Set(selectedSet.questionIds) : null;
+  const indexedQuestions = exam.questions.map((question, index) => ({ question, index }));
+  const visibleQuestions = selectedQuestionIds
+    ? indexedQuestions.filter(({ question }) => selectedQuestionIds.has(question.id))
+    : indexedQuestions;
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← ${escapeHtml(exam.name)}</button> <span> / Question coverage</span></div>
+    <div class="page-heading"><div><div class="eyebrow">Question coverage</div><h1>Question allocation</h1><p class="subheading">See where each question from the original bank appears.</p></div></div>
+    <section class="panel coverage-panel">
+      <div class="panel-heading"><div><h2>Questions</h2><p>${visibleQuestions.length} question${visibleQuestions.length === 1 ? "" : "s"} shown</p></div><label class="coverage-filter" for="coverage-filter"><span>Filter questions</span><select id="coverage-filter" data-exam-id="${escapeHtml(exam.id)}"><option value="all" ${selectedSet ? "" : "selected"}>All Questions</option>${exam.sets.map((set) => `<option value="${escapeHtml(set.id)}" ${selectedSet?.id === set.id ? "selected" : ""}>${escapeHtml(set.name)}</option>`).join("")}</select></label></div>
+      ${unassigned.length ? `<div class="coverage-action"><div><strong>${unassigned.length} unassigned question${unassigned.length === 1 ? "" : "s"}</strong><p>Create an additional set containing these questions. Existing sets will not change.</p></div><button class="button button-primary" data-action="create-unassigned-set" data-exam-id="${escapeHtml(exam.id)}">Create set from unassigned →</button></div>` : `<div class="coverage-action coverage-complete"><strong>Every question is already included in at least one set.</strong></div>`}
+      <div class="table-scroll"><table class="coverage-table"><thead><tr><th>Question no.</th><th>Topic</th><th>Question</th><th>Included in set(s)</th></tr></thead><tbody>${visibleQuestions.map(({ question, index }) => {
+        const setNames = memberships.get(question.id) || [];
+        return `<tr class="${setNames.length ? "" : "coverage-unassigned"}"><td>${index + 1}</td><td>${escapeHtml(question.topic)}</td><td>${escapeHtml(question.question)}</td><td>${setNames.length ? setNames.map((name) => `<span class="coverage-set-tag">${escapeHtml(name)}</span>`).join(" ") : `<span class="coverage-unassigned-label">Not in any set</span>`}</td></tr>`;
+      }).join("")}</tbody></table></div>
+    </section>`;
+}
+
 async function findExam(examId) {
   return (await allExams()).find((exam) => exam.id === examId);
+}
+
+async function createUnassignedSet(examId) {
+  const exam = await findExam(examId);
+  if (!exam) throw new Error("This exam could not be found.");
+  const assignedIds = new Set(exam.sets.flatMap((set) => set.questionIds));
+  const questionIds = exam.questions.filter((question) => !assignedIds.has(question.id)).map((question) => question.id);
+  if (!questionIds.length) {
+    notify("Every question is already included in a set.");
+    return;
+  }
+  const nextNumber = exam.sets.reduce((max, set) => {
+    const match = set.name.match(/^Set (\d+)$/);
+    return match ? Math.max(max, Number(match[1])) : max;
+  }, 0) + 1;
+  const set = { id: newId(), name: `Set ${String(nextNumber).padStart(2, "0")}`, questionIds };
+  exam.sets.push(set);
+  await saveExam(exam);
+  notify(`Created ${set.name} with ${questionIds.length} previously unassigned question${questionIds.length === 1 ? "" : "s"}.`);
+  setScreen("set-coverage", { examId, setId: set.id });
 }
 
 async function beginAttempt(examId, setId, attemptId = null) {
@@ -668,7 +722,9 @@ function selectMapValue(key, value) {
 app.addEventListener("change", async (event) => {
   const target = event.target;
   try {
-    if (target.matches("[data-review-question]") && activeAttempt) {
+    if (target.id === "coverage-filter") {
+      setScreen("set-coverage", { examId: target.dataset.examId, setId: target.value });
+    } else if (target.matches("[data-review-question]") && activeAttempt) {
       const { set, attempt } = activeAttempt;
       const questionId = set.questionIds[attempt.currentIndex];
       const reviewIds = new Set(attempt.reviewQuestionIds || []);
@@ -748,6 +804,8 @@ app.addEventListener("click", async (event) => {
         break;
       case "open-exam": setScreen("exam", { examId }); break;
       case "exam-dashboard": activeAttempt = null; setScreen("exam", { examId }); break;
+      case "set-coverage": setScreen("set-coverage", { examId, setId }); break;
+      case "create-unassigned-set": await createUnassignedSet(examId); break;
       case "start": await beginAttempt(examId, setId); break;
       case "resume": await beginAttempt(examId, setId, target.dataset.attemptId); break;
       case "toggle-answer": {

@@ -33,6 +33,8 @@ Header names such as `Topic`, `Question`, `Options`, `Correct Answer`, and `Expl
 
 Set the number of questions and sets, choose a passing score (62% by default), then assign a percentage to each topic (the total must be 100%). Each set gets the requested distribution using largest-remainder rounding; questions are sampled without duplicates within that set and can recur across sets. Every set must have enough questions available for its topic quota. The dashboard calculates the minimum number of correct answers needed to pass each set and shows the passing threshold on the score-over-time chart, with scores color-coded by performance. Topic tables use the same score bands for total, marked, and unmarked results, and show weighted averages for all three score columns.
 
+Use **Question coverage** at the top of the exam dashboard to view all questions, or open a set tile to filter to that set. A dropdown switches between all questions and any set. Questions not included in any set are highlighted; create an additional set from those questions without changing existing sets.
+
 Selections, review flags, and in-progress attempts are saved as you go. Mark questions during a set, open the marked-question list from the final question, and jump back to any marked question before submitting. Completed attempts show the score and per-topic performance split by marked and unmarked questions. The exam dashboard also shows cumulative topic stats, and completed recent-activity entries open their attempt results. Incorrect answers link to the original explanation and correct answer.
 
 ## Architecture
