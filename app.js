@@ -18,6 +18,11 @@ const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 const newId = () => crypto.randomUUID();
 const average = (values) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
 const formatDate = (value) => new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+const getPassingScore = (exam) => {
+  const score = Number(exam.passingScore ?? 62);
+  return Number.isFinite(score) && score >= 0 && score <= 100 ? score : 62;
+};
+const getRequiredCorrect = (questionCount, passScore) => Math.ceil(questionCount * passScore / 100);
 
 function allExams() {
   return supabaseClient.from("exams")
@@ -206,6 +211,7 @@ function renderCreate() {
       </div>
       <div class="form-section"><h2>3. Generate exam sets</h2><p class="field-hint">Each set uses the same topic mix. Questions are sampled without duplicates within a set; questions may appear in more than one set.</p>
         <div class="field-grid"><div class="field"><label for="questions-per-set">Questions per set *</label><input id="questions-per-set" type="number" min="1" max="500" value="${escapeHtml(state.questionsPerSet || 20)}"></div><div class="field"><label for="set-count">Number of sets *</label><input id="set-count" type="number" min="1" max="100" value="${escapeHtml(state.setCount || 3)}"></div></div>
+        <div class="field"><label for="passing-score">Passing score (%) *</label><input id="passing-score" type="number" min="1" max="100" step="1" value="${escapeHtml(state.passingScore ?? 62)}"><span class="field-hint">Set the minimum score needed to pass. You can change this before creating the exam.</span></div>
       </div>${topicSection}
       <div id="form-error" class="inline-error" role="alert"></div>
       <div class="form-actions"><button type="button" class="button button-quiet" data-action="home">Cancel</button><button type="submit" class="button button-primary">Create exam & generate sets →</button></div>` : ""}
@@ -405,14 +411,16 @@ async function createExam(event) {
     createState.name = document.querySelector("#exam-name").value.trim();
     createState.questionsPerSet = Number(document.querySelector("#questions-per-set").value);
     createState.setCount = Number(document.querySelector("#set-count").value);
+    createState.passingScore = Number(document.querySelector("#passing-score").value);
     if (!createState.name) throw new Error("Enter a name for your exam.");
     if (!Number.isInteger(createState.questionsPerSet) || createState.questionsPerSet < 1 || createState.questionsPerSet > 500) throw new Error("Questions per set must be between 1 and 500.");
     if (!Number.isInteger(createState.setCount) || createState.setCount < 1 || createState.setCount > 100) throw new Error("The number of sets must be between 1 and 100.");
+    if (!Number.isInteger(createState.passingScore) || createState.passingScore < 1 || createState.passingScore > 100) throw new Error("The passing score must be a whole percentage between 1 and 100.");
     if (createState.topicTotal !== 100) throw new Error("Topic percentages must add up to exactly 100%.");
     const questions = buildQuestions();
     const topics = createState.topics.map(({ name, percent }) => ({ name, percent }));
     const sets = makeSets(questions, createState.questionsPerSet, createState.setCount, topics);
-    const exam = { id: newId(), name: createState.name, createdAt: Date.now(), questions, sets, topics, attempts: [] };
+    const exam = { id: newId(), name: createState.name, createdAt: Date.now(), questions, sets, topics, passingScore: createState.passingScore, attempts: [] };
     await saveExam(exam);
     createState = null;
     notify("Your exam and sets are ready.");
@@ -431,18 +439,30 @@ async function renderExamDashboard(examId) {
   const best = scores.length ? Math.max(...scores) : 0;
   const chartItems = completed.slice().sort((a, b) => a.completedAt - b.completedAt);
   const maxScore = 100;
+  const passScore = getPassingScore(exam);
+  const questionsPerSet = exam.sets[0]?.questionIds.length || 0;
+  const requiredCorrect = getRequiredCorrect(questionsPerSet, passScore);
   app.innerHTML = `
     <div class="breadcrumb"><button data-action="home">← All exams</button> <span> / ${escapeHtml(exam.name)}</span></div>
     <div class="page-heading"><div><div class="eyebrow">Exam dashboard</div><h1>${escapeHtml(exam.name)}</h1><p class="subheading">${exam.questions.length} questions across ${exam.topics.length} topics · created ${formatDate(exam.createdAt)}</p></div></div>
-    <div class="stats-grid">
+    <div class="stats-grid exam-stats-grid">
       <div class="stat-card"><div class="stat-label">Total runs</div><strong>${exam.attempts.length}</strong><small>${completed.length} completed</small></div>
       <div class="stat-card"><div class="stat-label">Average score</div><strong>${completed.length ? `${avg}%` : "—"}</strong><small>Across completed runs</small></div>
       <div class="stat-card"><div class="stat-label">Best result</div><strong>${completed.length ? `${best}%` : "—"}</strong><small>${completed.length ? "Keep it up" : "Your first run awaits"}</small></div>
-      <div class="stat-card"><div class="stat-label">Question sets</div><strong>${exam.sets.length}</strong><small>${exam.sets[0]?.questionIds.length || 0} questions per set</small></div>
+      <div class="stat-card"><div class="stat-label">Question sets</div><strong>${exam.sets.length}</strong><small>${questionsPerSet} questions per set</small></div>
+      <div class="stat-card"><div class="stat-label">Passing score</div><strong>${passScore}%</strong><small>Need ${requiredCorrect} of ${questionsPerSet} correct per set</small></div>
     </div>
     <div class="dashboard-columns">
       <section class="panel"><div class="panel-heading"><div><h2>Score over time</h2><p>Your completed exam runs, from oldest to newest</p></div>${completed.length ? `<span class="tag">${completed.length} runs</span>` : ""}</div>
-        <div class="chart">${chartItems.length ? chartItems.map((attempt, index) => `<div class="chart-item" title="Run ${index + 1}: ${attempt.score}%"><div class="chart-bar-wrap"><div class="chart-bar" style="height:${Math.max(4, Math.min(100, attempt.score / maxScore * 100))}%"><span class="chart-value">${attempt.score}%</span></div></div><span class="chart-label">Run ${index + 1}</span></div>`).join("") : `<div class="chart-empty">Complete your first set to see your progress here.</div>`}</div>
+        <div class="chart"><div class="chart-plot"><div class="chart-threshold" style="bottom:calc(18px + ${passScore * 1.4}px)" aria-label="Passing score ${passScore}%"><span>Pass ${passScore}%</span></div>${chartItems.length ? chartItems.map((attempt, index) => {
+          const set = exam.sets.find((item) => item.id === attempt.setId);
+          const exactScore = set?.questionIds.length && Number.isFinite(attempt.correctCount)
+            ? attempt.correctCount / set.questionIds.length * 100
+            : attempt.score;
+          const barClass = exactScore >= passScore ? "chart-bar-passing" : exactScore >= passScore / 2 ? "chart-bar-near-passing" : "chart-bar-below-passing";
+          return `<div class="chart-item" title="Run ${index + 1}: ${attempt.score}%"><div class="chart-bar-wrap"><div class="chart-bar ${barClass}" style="height:${Math.max(4, Math.min(100, exactScore / maxScore * 100))}%"><span class="chart-value">${attempt.score}%</span></div></div><span class="chart-label">Run ${index + 1}</span></div>`;
+        }).join("") : `<div class="chart-empty">Complete your first set to see your progress here.</div>`}</div></div>
+        <div class="chart-legend"><span><i class="legend-line"></i>Passing score</span><span><i class="legend-dot legend-green"></i>At or above pass</span><span><i class="legend-dot legend-yellow"></i>Half pass to pass</span><span><i class="legend-dot legend-red"></i>Below half pass</span></div>
       </section>
       <section class="panel"><div class="panel-heading"><div><h2>Recent activity</h2><p>Open a completed attempt to review its stats</p></div></div><div class="history-list">${exam.attempts.length ? exam.attempts.slice().sort((a, b) => (b.completedAt || b.startedAt) - (a.completedAt || a.startedAt)).slice(0, 5).map((attempt) => `<${attempt.status === "completed" ? "button" : "div"}${attempt.status === "completed" ? ` type="button" data-action="result" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}" aria-label="View ${escapeHtml(attempt.setName)} results"` : ""} class="history-row"><div><strong>${escapeHtml(attempt.setName)}</strong><br><span>${formatDate(attempt.completedAt || attempt.startedAt)} · ${attempt.status === "completed" ? "Completed" : "In progress"}</span></div><strong>${attempt.status === "completed" ? `${attempt.score}%` : "—"}</strong></${attempt.status === "completed" ? "button" : "div"}>`).join("") : `<div class="chart-empty">No attempts yet. Pick a set to begin.</div>`}</div></section>
     </div>
@@ -453,7 +473,7 @@ async function renderExamDashboard(examId) {
       const done = attempts.filter((attempt) => attempt.status === "completed");
       return `<article class="set-card"><div class="set-info"><h3>${escapeHtml(set.name)}</h3><p>${set.questionIds.length} questions · ${done.length} completed run${done.length === 1 ? "" : "s"}</p></div><div class="set-actions"><span class="set-run-meta">${draft ? `Question ${(draft.currentIndex || 0) + 1} in progress` : done.length ? `Best ${Math.max(...done.map((attempt) => attempt.score))}%` : "Ready when you are"}</span><button class="button button-primary" data-action="${draft ? "resume" : "start"}" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(set.id)}" ${draft ? `data-attempt-id="${escapeHtml(draft.id)}"` : ""}>${draft ? "Resume" : "Start set"} →</button></div></article>`;
     }).join("")}</div>
-    ${renderTopicStats("Overall performance by topic", getOverallTopicStats(exam), "Across all completed attempts")}`;
+    ${renderTopicStats("Overall performance by topic", getOverallTopicStats(exam), "Across all completed attempts", passScore)}`;
 }
 
 async function findExam(examId) {
@@ -534,16 +554,19 @@ async function renderResult(examId, attemptId) {
   if (!exam || !attempt || attempt.status !== "completed") return setScreen("home");
   const set = exam.sets.find((item) => item.id === attempt.setId);
   const wrongCount = set.questionIds.length - attempt.correctCount;
+  const passScore = getPassingScore(exam);
+  const requiredCorrect = getRequiredCorrect(set.questionIds.length, passScore);
+  const passed = attempt.correctCount >= requiredCorrect;
   app.innerHTML = `
     <div class="breadcrumb"><button data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">← ${escapeHtml(exam.name)}</button> <span> / Results</span></div>
-    <section class="result-hero"><div><div class="eyebrow">Exam complete · ${escapeHtml(set.name)}</div><h1>${attempt.score >= 70 ? "Nice work!" : "Keep building momentum."}</h1><p>You got ${attempt.correctCount} of ${set.questionIds.length} questions correct.</p></div><div class="result-score"><strong>${attempt.score}%</strong><span>YOUR SCORE</span></div></section>
+    <section class="result-hero"><div><div class="eyebrow">Exam complete · ${escapeHtml(set.name)}</div><h1>${passed ? "You passed!" : "Keep building momentum."}</h1><p>You got ${attempt.correctCount} of ${set.questionIds.length} questions correct. Passing score: ${passScore}% (${requiredCorrect} correct needed).</p></div><div class="result-score"><strong>${attempt.score}%</strong><span>YOUR SCORE</span></div></section>
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-label">Correct answers</div><strong>${attempt.correctCount}<small> / ${set.questionIds.length}</small></strong></div>
       <div class="stat-card"><div class="stat-label">Marked for review</div><strong>${(attempt.reviewQuestionIds || []).length}</strong><small>${wrongCount} incorrect answer${wrongCount === 1 ? "" : "s"} in this run</small></div>
       <div class="stat-card"><div class="stat-label">Completed</div><strong style="font-size:17px">${formatDate(attempt.completedAt)}</strong><small>${new Date(attempt.completedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</small></div>
       <div class="stat-card"><div class="stat-label">Exam average</div><strong>${Math.round(average(exam.attempts.filter((item) => item.status === "completed").map((item) => item.score)))}%</strong><small>Across all completed runs</small></div>
     </div>
-    ${renderTopicStats("Performance by topic and review status", getAttemptTopicStats(exam, set, attempt), "Review-marked and unmarked questions are scored separately")}
+    ${renderTopicStats("Performance by topic and review status", getAttemptTopicStats(exam, set, attempt), "Review-marked and unmarked questions are scored separately", passScore)}
     <div class="result-actions"><button class="button button-primary" data-action="exam-dashboard" data-exam-id="${escapeHtml(exam.id)}">Back to exam dashboard</button>${wrongCount ? `<button class="button button-secondary" data-action="review" data-exam-id="${escapeHtml(exam.id)}" data-attempt-id="${escapeHtml(attempt.id)}">Review ${wrongCount} incorrect answer${wrongCount === 1 ? "" : "s"} →</button>` : ""}<button class="button button-quiet" data-action="start" data-exam-id="${escapeHtml(exam.id)}" data-set-id="${escapeHtml(attempt.setId)}">Try this set again</button></div>`;
 }
 
@@ -587,8 +610,21 @@ function scoreLabel(correct, total) {
   return total ? `${Math.round(correct / total * 100)}% (${correct}/${total})` : "—";
 }
 
-function renderTopicStats(title, stats, description) {
-  return `<section class="panel topic-stats"><div class="panel-heading"><div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(description)}</p></div></div>${stats.length ? `<div class="table-scroll"><table class="topic-table"><thead><tr><th>Topic</th><th>Score</th><th>Marked for review</th><th>Score on marked</th><th>Not marked for review</th><th>Score on not marked</th></tr></thead><tbody>${stats.map((row) => `<tr><td>${escapeHtml(row.topic)}</td><td>${scoreLabel(row.correct, row.total)}</td><td>${row.marked}</td><td>${scoreLabel(row.markedCorrect, row.marked)}</td><td>${row.unmarked}</td><td>${scoreLabel(row.unmarkedCorrect, row.unmarked)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="chart-empty">Complete an exam set to see topic statistics.</div>`}</section>`;
+function renderTopicScore(correct, total, passScore) {
+  if (!total) return "—";
+  const score = correct / total * 100;
+  const scoreClass = score >= passScore ? "topic-score-passing" : score >= passScore / 2 ? "topic-score-near-passing" : "topic-score-below-passing";
+  return `<span class="topic-score ${scoreClass}">${scoreLabel(correct, total)}</span>`;
+}
+
+function renderTopicStats(title, stats, description, passScore) {
+  const totals = stats.reduce((sum, row) => {
+    for (const key of ["total", "correct", "marked", "markedCorrect", "unmarked", "unmarkedCorrect"]) sum[key] += row[key];
+    return sum;
+  }, { total: 0, correct: 0, marked: 0, markedCorrect: 0, unmarked: 0, unmarkedCorrect: 0 });
+  return `<section class="panel topic-stats"><div class="panel-heading"><div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(description)}</p></div></div>${stats.length ? `<div class="table-scroll"><table class="topic-table"><thead><tr><th>Topic</th><th>Score</th><th>Marked for review</th><th>Score on marked</th><th>Not marked for review</th><th>Score on not marked</th></tr></thead><tbody>${stats.map((row) => {
+    return `<tr><td>${escapeHtml(row.topic)}</td><td>${renderTopicScore(row.correct, row.total, passScore)}</td><td>${row.marked}</td><td>${renderTopicScore(row.markedCorrect, row.marked, passScore)}</td><td>${row.unmarked}</td><td>${renderTopicScore(row.unmarkedCorrect, row.unmarked, passScore)}</td></tr>`;
+  }).join("")}</tbody><tfoot><tr><th>Average</th><td>${renderTopicScore(totals.correct, totals.total, passScore)}</td><td>${totals.marked}</td><td>${renderTopicScore(totals.markedCorrect, totals.marked, passScore)}</td><td>${totals.unmarked}</td><td>${renderTopicScore(totals.unmarkedCorrect, totals.unmarked, passScore)}</td></tr></tfoot></table></div>` : `<div class="chart-empty">Complete an exam set to see topic statistics.</div>`}</section>`;
 }
 
 function renderMarkedReview() {
@@ -684,6 +720,7 @@ app.addEventListener("input", (event) => {
   if (event.target.id === "exam-name") createState.name = event.target.value;
   if (event.target.id === "questions-per-set") createState.questionsPerSet = event.target.value;
   if (event.target.id === "set-count") createState.setCount = event.target.value;
+  if (event.target.id === "passing-score") createState.passingScore = event.target.value;
   if (event.target.matches("[data-topic-index]")) {
     createState.topics[Number(event.target.dataset.topicIndex)].percent = Number(event.target.value);
     updateTopicSummary();
