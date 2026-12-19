@@ -29,6 +29,12 @@ The first row must contain headers. Each subsequent row is one question. During 
 
 Header names such as `Topic`, `Question`, `Options`, `Correct Answer`, and `Explanation` are detected automatically when possible. The user can choose the worksheet and change any mapping. Empty rows are ignored.
 
+## Question photos
+
+When creating an exam, tick **I have photos to add to some questions** if some questions need an image (a diagram, a screenshot, a table…). After the spreadsheet is loaded and the sets are generated, a photos step appears: one row per photo, with a dropdown listing every question, an image upload, a **+** button to add more rows, and a trash button on each row to remove it. **Previous** returns to the creation form; **Complete** saves the exam with its photos. The same question can receive several photos by adding several rows for it. Photos appear under the question during the exam and in the incorrect-answer review.
+
+Photos are stored inside the exam data in Supabase (as data URLs on each question), so they follow the exam to any device. Large images are resized in the browser before saving (longest side 1600 px, JPEG) to keep the exam payload small; small images are kept as uploaded.
+
 ## Exam sets and results
 
 Set the number of questions and sets, choose a passing score (62% by default), then assign a percentage to each topic (the total must be 100%). Each set gets the requested distribution using largest-remainder rounding; questions are sampled without duplicates within that set and can recur across sets. Every set must have enough questions available for its topic quota. The dashboard calculates the minimum number of correct answers needed to pass each set and shows the passing threshold on the score-over-time chart, with scores color-coded by performance. Topic tables use the same score bands for total, marked, and unmarked results, and show weighted averages for all three score columns.
