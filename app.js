@@ -147,6 +147,7 @@ async function render() {
   if (!currentUser) return renderAuth();
   if (screen.name === "home") return renderHome();
   if (screen.name === "create") return renderCreate();
+  if (screen.name === "create-photos") return renderCreatePhotos();
   if (screen.name === "exam") return renderExamDashboard(screen.examId);
   if (screen.name === "set-coverage") return renderSetCoverage(screen.examId, screen.setId);
   if (screen.name === "run") return renderRun();
@@ -202,6 +203,7 @@ function renderCreate() {
           <div class="field"><label for="question-file">Question file *</label><div class="file-drop"><div class="file-icon">▦</div><div class="file-drop-content"><strong>${state.fileName ? "File selected" : "Choose a spreadsheet"}</strong><span>${escapeHtml(state.fileName || "Excel (.xlsx, .xls) or CSV")}</span></div><input id="question-file" type="file" accept=".xlsx,.xls,.csv"></div></div>
         </div>
         ${state.sheetNames?.length > 1 ? `<div class="field" style="margin-top:14px"><label for="sheet-select">Worksheet</label><select id="sheet-select">${state.sheetNames.map((name, i) => `<option value="${i}" ${i === state.sheetIndex ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></div>` : ""}
+        <label class="photos-flag"><input type="checkbox" id="has-photos" ${state.hasPhotos ? "checked" : ""}> <span><strong>I have photos to add to some questions</strong><small>After the questions are loaded, you will attach each photo to its question. Photos appear under the question during the exam.</small></span></label>
       </div>
       ${hasData ? `<div class="form-section"><h2>2. Map your columns</h2><p class="field-hint">Tell us where each question field lives. For answers, use comma-separated letters (A, C), option numbers (1, 3), or exact option text.</p>
         <div class="mapping-grid">${columnSelect("topic", "Topic")}${columnSelect("question", "Question")}${columnSelect("correct", "Correct answer")}${columnSelect("explanation", "Explanation", false)}</div>
@@ -215,7 +217,7 @@ function renderCreate() {
         <div class="field"><label for="passing-score">Passing score (%) *</label><input id="passing-score" type="number" min="1" max="100" step="1" value="${escapeHtml(state.passingScore ?? 62)}"><span class="field-hint">Set the minimum score needed to pass. You can change this before creating the exam.</span></div>
       </div>${topicSection}
       <div id="form-error" class="inline-error" role="alert"></div>
-      <div class="form-actions"><button type="button" class="button button-quiet" data-action="home">Cancel</button><button type="submit" class="button button-primary">Create exam & generate sets →</button></div>` : ""}
+      <div class="form-actions"><button type="button" class="button button-quiet" data-action="home">Cancel</button><button type="submit" id="create-submit" class="button button-primary">${state.hasPhotos ? "Continue to photos →" : "Create exam & generate sets →"}</button></div>` : ""}
     </form>`;
   updateTopicSummary();
 }
@@ -422,6 +424,15 @@ async function createExam(event) {
     const topics = createState.topics.map(({ name, percent }) => ({ name, percent }));
     const sets = makeSets(questions, createState.questionsPerSet, createState.setCount, topics);
     const exam = { id: newId(), name: createState.name, createdAt: Date.now(), questions, sets, topics, passingScore: createState.passingScore, attempts: [] };
+    createState.hasPhotos = document.querySelector("#has-photos")?.checked ?? createState.hasPhotos;
+    if (createState.hasPhotos) {
+      createState.pendingExam = exam;
+      if (!Array.isArray(createState.photoRows) || !createState.photoRows.length) {
+        createState.photoRows = [{ questionIndex: "", dataUrl: "", fileName: "" }];
+      }
+      setScreen("create-photos");
+      return;
+    }
     await saveExam(exam);
     createState = null;
     notify("Your exam and sets are ready.");
@@ -429,6 +440,118 @@ async function createExam(event) {
   } catch (error) {
     errorEl.textContent = error.message;
   }
+}
+
+const MAX_PHOTO_DIMENSION = 1600;
+const MAX_PHOTO_BYTES = 500000;
+const MAX_PHOTOS_TOTAL_CHARS = 12000000;
+
+function renderCreatePhotos() {
+  const exam = createState?.pendingExam;
+  if (!exam) return setScreen("create");
+  const rows = Array.isArray(createState.photoRows) ? createState.photoRows : (createState.photoRows = []);
+  const questionOptions = (selected) => exam.questions.map((question, index) => {
+    const text = question.question.length > 90 ? `${question.question.slice(0, 90)}…` : question.question;
+    return `<option value="${index}" ${String(selected) === String(index) ? "selected" : ""}>${index + 1}. ${escapeHtml(question.topic)} — ${escapeHtml(text)}</option>`;
+  }).join("");
+  app.innerHTML = `
+    <div class="breadcrumb"><button data-action="home">← Dashboard</button> <span> / Create exam / Photos</span></div>
+    <div class="page-heading"><div><div class="eyebrow">New exam</div><h1>Add photos to questions.</h1><p class="subheading">One row per photo: choose the question, then upload the image. It will appear under that question during the exam.</p></div></div>
+    <section class="panel form-panel">
+      <div class="photo-rows">${rows.length ? rows.map((row, index) => `
+        <div class="photo-row">
+          <div class="field"><label for="photo-question-${index}">Question</label><select id="photo-question-${index}" data-photo-question="${index}"><option value="">Choose a question</option>${questionOptions(row.questionIndex)}</select></div>
+          <div class="field"><label for="photo-file-${index}">Photo</label><input id="photo-file-${index}" type="file" accept="image/*" data-photo-file="${index}">${row.fileName ? `<span class="photo-file-name">${escapeHtml(row.fileName)}</span>` : ""}</div>
+          ${row.dataUrl ? `<img class="photo-thumb" src="${row.dataUrl}" alt="Preview of the uploaded photo">` : `<div class="photo-thumb photo-thumb-empty" aria-hidden="true">▦</div>`}
+          <button type="button" class="button button-quiet photo-remove" data-action="remove-photo-row" data-photo-index="${index}" aria-label="Remove this photo" title="Remove this photo">🗑</button>
+        </div>`).join("") : `<div class="preview-box">No photos added yet. Use the + button to add one, or press Complete to create the exam without photos.</div>`}
+      </div>
+      <button type="button" class="button button-secondary photo-add" data-action="add-photo-row"><span class="plus">+</span> Add another photo</button>
+      <p class="field-hint">You can attach more than one photo to the same question by adding another row for it. Large photos are resized automatically before saving.</p>
+      <div id="photo-error" class="inline-error" role="alert"></div>
+      <div class="form-actions"><button type="button" class="button button-secondary" data-action="photos-previous">← Previous</button><button type="button" class="button button-primary" data-action="photos-complete">Complete ✓</button></div>
+    </section>`;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Could not read this image file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function photoFileToDataUrl(file) {
+  if (!file.type.startsWith("image/")) throw new Error("Please choose an image file.");
+  if (file.type === "image/svg+xml" || file.type === "image/gif") {
+    if (file.size > 2000000) throw new Error("This image is too large. Please use a smaller one (under 2 MB).");
+    return readFileAsDataUrl(file);
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("Could not read this image file."));
+      image.src = objectUrl;
+    });
+    const largestSide = Math.max(image.naturalWidth, image.naturalHeight);
+    if (largestSide <= MAX_PHOTO_DIMENSION && file.size <= MAX_PHOTO_BYTES) {
+      return await readFileAsDataUrl(file);
+    }
+    const scale = Math.min(1, MAX_PHOTO_DIMENSION / largestSide);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function completeCreateWithPhotos() {
+  const errorEl = document.querySelector("#photo-error");
+  const completeButton = document.querySelector('[data-action="photos-complete"]');
+  if (errorEl) errorEl.textContent = "";
+  try {
+    const exam = createState?.pendingExam;
+    if (!exam) return setScreen("create");
+    const rows = (createState.photoRows || []).filter((row) => row.dataUrl);
+    if (rows.some((row) => row.questionIndex === "" || row.questionIndex === undefined || !exam.questions[Number(row.questionIndex)])) {
+      throw new Error("Choose a question for every photo, or remove that row with the trash button.");
+    }
+    if (rows.reduce((sum, row) => sum + row.dataUrl.length, 0) > MAX_PHOTOS_TOTAL_CHARS) {
+      throw new Error("These photos are too large together. Remove some of them or use smaller images.");
+    }
+    for (const question of exam.questions) delete question.images;
+    for (const row of rows) {
+      const question = exam.questions[Number(row.questionIndex)];
+      if (!Array.isArray(question.images)) question.images = [];
+      question.images.push(row.dataUrl);
+    }
+    if (completeButton) completeButton.disabled = true;
+    await saveExam(exam);
+    createState = null;
+    notify(rows.length ? `Your exam is ready, with ${rows.length} photo${rows.length === 1 ? "" : "s"} attached.` : "Your exam and sets are ready.");
+    setScreen("exam", { examId: exam.id });
+  } catch (error) {
+    if (completeButton) completeButton.disabled = false;
+    if (errorEl) errorEl.textContent = error.message;
+    else notify(error.message);
+  }
+}
+
+function questionImagesHtml(question) {
+  const images = Array.isArray(question.images)
+    ? question.images.filter((src) => typeof src === "string" && src.startsWith("data:image/"))
+    : [];
+  if (!images.length) return "";
+  return `<div class="question-images">${images.map((src, index) => `<img src="${src}" alt="Photo ${index + 1} for this question" loading="lazy">`).join("")}</div>`;
 }
 
 async function renderExamDashboard(examId) {
@@ -574,6 +697,7 @@ async function renderRun() {
       <div class="progress-track"><div class="progress-fill" style="width:${(index + 1) / set.questionIds.length * 100}%"></div></div>
       <div class="exam-topline"><span>Question ${index + 1} of ${set.questionIds.length}</span><span class="tag">Saved to your account</span></div>
       <article class="question-card"><span class="question-topic">${escapeHtml(question.topic)}</span><h1>${escapeHtml(question.question)}</h1>
+        ${questionImagesHtml(question)}
         <p class="question-instruction">Select ${question.expectedCount === 1 ? "one answer" : `${question.expectedCount} answers`} to continue.</p>
         <div class="option-list">${question.options.map((option, optionIndex) => `<button class="option-button ${selected.includes(optionIndex) ? "selected" : ""}" data-action="toggle-answer" data-option-index="${optionIndex}" aria-pressed="${selected.includes(optionIndex)}"><span class="option-letter">${String.fromCharCode(65 + optionIndex)}</span><span>${escapeHtml(option)}</span></button>`).join("")}</div>
       </article>
@@ -706,6 +830,7 @@ async function renderReview(examId, attemptId) {
     ${wrong.length ? wrong.map((question) => {
       const selected = attempt.answers[question.id] || [];
       return `<article class="wrong-question"><span class="question-topic">${escapeHtml(question.topic)}</span><h3>${escapeHtml(question.question)}</h3>
+        ${questionImagesHtml(question)}
         <p class="answer-line answer-wrong"><strong>Your answer:</strong> ${selected.length ? selected.map((index) => `${String.fromCharCode(65 + index)}. ${escapeHtml(question.options[index])}`).join("; ") : "No answer"}</p>
         <p class="answer-line answer-right"><strong>Correct answer:</strong> ${question.correctIndexes.map((index) => `${String.fromCharCode(65 + index)}. ${escapeHtml(question.options[index])}`).join("; ")}</p>
         ${question.explanation ? `<div class="explanation"><strong>Explanation</strong><br>${escapeHtml(question.explanation)}</div>` : ""}</article>`;
@@ -722,7 +847,22 @@ function selectMapValue(key, value) {
 app.addEventListener("change", async (event) => {
   const target = event.target;
   try {
-    if (target.id === "coverage-filter") {
+    if (target.id === "has-photos") {
+      if (createState) createState.hasPhotos = target.checked;
+      const submitButton = document.querySelector("#create-submit");
+      if (submitButton) submitButton.textContent = target.checked ? "Continue to photos →" : "Create exam & generate sets →";
+    } else if (target.matches("[data-photo-question]")) {
+      const row = createState?.photoRows?.[Number(target.dataset.photoQuestion)];
+      if (row) row.questionIndex = target.value;
+    } else if (target.matches("[data-photo-file]")) {
+      const row = createState?.photoRows?.[Number(target.dataset.photoFile)];
+      const file = target.files?.[0];
+      if (row && file) {
+        row.dataUrl = await photoFileToDataUrl(file);
+        row.fileName = file.name;
+        renderCreatePhotos();
+      }
+    } else if (target.id === "coverage-filter") {
       setScreen("set-coverage", { examId: target.dataset.examId, setId: target.value });
     } else if (target.matches("[data-review-question]") && activeAttempt) {
       const { set, attempt } = activeAttempt;
@@ -796,8 +936,19 @@ app.addEventListener("click", async (event) => {
     const setId = target.dataset.setId;
     switch (target.dataset.action) {
       case "home": createState = null; activeAttempt = null; setScreen("home"); break;
-      case "create": createState = { fileName: "", rows: [], headers: [], mapping: {}, optionMode: "single", topics: [] }; setScreen("create"); break;
+      case "create": createState = { fileName: "", rows: [], headers: [], mapping: {}, optionMode: "single", topics: [], hasPhotos: false, photoRows: [] }; setScreen("create"); break;
       case "import-local": await importLegacyExams(); break;
+      case "add-photo-row":
+        if (!Array.isArray(createState.photoRows)) createState.photoRows = [];
+        createState.photoRows.push({ questionIndex: "", dataUrl: "", fileName: "" });
+        renderCreatePhotos();
+        break;
+      case "remove-photo-row":
+        createState.photoRows.splice(Number(target.dataset.photoIndex), 1);
+        renderCreatePhotos();
+        break;
+      case "photos-previous": setScreen("create"); break;
+      case "photos-complete": await completeCreateWithPhotos(); break;
       case "toggle-auth":
         authMode = authMode === "signin" ? "signup" : "signin";
         renderAuth();
